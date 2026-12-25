@@ -25,6 +25,16 @@ const GUARDS=[{n:'HIGH GUARD',dS:1,dH:1,dB:1,bc:.9,slip:.65,rg:1,spd:1,atk:1,gl:
 const FLOW=[['lead:straight','rear:straight'],['lead:straight','rear:straight','lead:hook'],['lead:straight','lead:straight','rear:straight'],['lead:straight','rear:straight','lead:hook','rear:straight'],['rear:straight','lead:hook','rear:straight'],['lead:hook','rear:straight'],['lead:straight','rear:upper'],['lead:hook','rear:hook'],['lead:straight','lead:hook'],['rear:straight','lead:hook'],['lead:straight','lead:straight']];
 function matchFlow(chain,id){for(const c of FLOW){for(let n=Math.min(chain.length,c.length-1);n>=1;n--){if(c[n]!==id)continue;let ok=true;for(let i=0;i<n;i++)if(chain[chain.length-n+i]!==c[i]){ok=false;break}if(ok)return true}}return false}
 const RT=90*60;
+let MCB=null;
+const cntMC=b=>Object.values(b).reduce((a,h)=>a+Object.values(h).reduce((x,l)=>x+l.length,0),0);
+function sane(b){const o={lead:{straight:[],hook:[],upper:[]},rear:{straight:[],hook:[],upper:[]}};for(const h in o)for(const k in o[h])o[h][k]=((b[h]&&b[h][k])||[]).filter(t=>t.length===24&&t.every(p=>p.every(Number.isFinite))&&Math.max(...t.map(p=>p[2]))>.6&&Math.max(...t.map(p=>p[2]))<1.4);return o}
+function useMC(b){try{MCB=sane(b)}catch(e){MCB=null}}
+function pickMC(s){const L=MCB&&MCB[s.hand]&&MCB[s.hand][s.kind];return L&&L.length?L[Math.floor(Math.random()*L.length)]:null}
+(function loadMC(){try{const c=localStorage.getItem('mcb1');if(c){const b=JSON.parse(c);if(cntMC(b)>=6){useMC(b);return}}}catch(e){}
+import('./mocap.js').then(async m=>{try{const CL=[['14_01','14'],['14_02','14'],['14_03','14'],['13_17','13'],['13_18','13']];const all={lead:{straight:[],hook:[],upper:[]},rear:{straight:[],hook:[],upper:[]}};
+for(const c of CL){let txt=null;for(const u of ['https://cdn.jsdelivr.net/gh/Shriinivas/cmubvh/Sequence-010-014/'+c[1]+'/Data/'+c[0]+'.zip','https://raw.githubusercontent.com/Shriinivas/cmubvh/master/Sequence-010-014/'+c[1]+'/Data/'+c[0]+'.zip']){try{txt=await m.loadClip(u);break}catch(e){}}
+if(txt){try{m.merge(all,m.extract(m.parseBVH(txt)).bank)}catch(e){}}await new Promise(r=>setTimeout(r,30))}
+useMC(all);if(MCB&&cntMC(MCB)>=6){try{localStorage.setItem('mcb1',JSON.stringify(MCB))}catch(e){}}}catch(e){}}).catch(()=>{})})();
 function resize(){DPR=Math.min(2,window.devicePixelRatio||1);W=window.innerWidth;H=window.innerHeight;cv.width=Math.floor(W*DPR);cv.height=Math.floor(H*DPR);if(renderer){renderer.setPixelRatio(DPR);renderer.setSize(W,H,false);cam3.aspect=W/H;cam3.setViewOffset(W,H,0,-.06*H,W,H);cam3.updateProjectionMatrix()}layout()}
 function layout(){const s=Math.min(H*.115,W*.07),gap=s*.14,x0=W-3*s-3*gap-8,y0=H-4*s-4*gap-8;
 const n=[['jab','JAB'],['cross','POWER'],['body','BODY'],['lhook','L HOOK'],['rhook','R HOOK'],['blk','BLOCK'],['lup','L UPPER'],['rup','R UPPER'],['push','PUSH'],['sidel','SIDE L'],['sider','SIDE R'],['clinch','CLINCH']];
@@ -116,7 +126,7 @@ if(edge(0,b)&&!hasS()&&!b[2]&&!b[3])pad.pend.push({k:'x',t:0});
 if(edge(1,b)&&!hasS()&&!b[2]&&!b[3])pad.pend.push({k:'o',t:0});
 for(let i=pad.pend.length-1;i>=0;i--){const q=pad.pend[i];q.t++;
 if(q.k==='lead'||q.k==='rear'){if(b[0])q.x=true;if(b[1])q.o=true;if(b[4])q.l=true;if(b[5])q.pw=true;if(b[6])q.body=true;if(edge(7,b))q.fe=true;q.r2h=!!b[7]&&!q.fe;
-if(q.t<=3){const ns=specQ(q);if(ns!==q.cur){if(p.punch===q.cur){p.st=Math.max(0,p.st-(ns.cost-q.cur.cost));p.punch=ns}else if(p.buf&&p.buf.s===q.cur)p.buf.s=ns;q.cur=ns}}
+if(q.t<=3){const ns=specQ(q);if(ns!==q.cur){if(p.punch===q.cur){p.st=Math.max(0,p.st-(ns.cost-q.cur.cost));p.punch=ns;p.mc=pickMC(ns)}else if(p.buf&&p.buf.s===q.cur)p.buf.s=ns;q.cur=ns}}
 if(q.t>=3)pad.pend.splice(i,1)}
 else if(q.t>=2){pad.pend.splice(i,1);if(!q.cancel){if(q.k==='x'){tryClinch(p,e);lastKey='clinch'}else{tryPush(p,e);lastKey='push'}}}}
 }
@@ -150,7 +160,7 @@ function spawn(d,n,col){for(let i=0;i<n;i++)g.parts.push({x:d.x+rand(-.1,.1),y:1
 function startPunch(f,s){if(f.punch||f.state!=='idle'||f.side||f.piv||f.pushT>0||f.taunt>0||f.st<s.cost*.4)return false;
 const id=s.hand+':'+s.kind;if(g.t-f.chainT>55)f.chain=[];
 const fl=!s.feint&&matchFlow(f.chain,id);f.flow=fl;
-f.punch=s;f.pt=fl?2:0;f.hit=false;f.st=Math.max(0,f.st-s.cost*(fl?.85:1));
+f.punch=s;f.mc=pickMC(s);f.pt=fl?2:0;f.hit=false;f.st=Math.max(0,f.st-s.cost*(fl?.85:1));
 if(!s.feint){f.thrown++;f.chain.push(id);if(f.chain.length>4)f.chain.shift();f.chainT=g.t;if(fl&&!f.ai&&f.chain.length>=3)fx(f,'COMBO x'+f.chain.length,'#ff0')}
 return true}
 function startPivot(f,dir){if(f.state!=='idle'||f.punch||f.side||f.piv||f.pivCd>0||f.st<3||f.pushT>0||f.taunt>0)return;f.piv={t:0,dir:dir};f.st-=3;f.pivCd=18;f.advT=30;if(f.o)f.o.turnT=22;f.buf=null}
@@ -326,7 +336,13 @@ if(f.punch){const s=f.punch,p=f.pt/s.dur;let ex;if(p<.1)ex=-.18*Math.sin(Math.PI
 if(s.feint)ex*=.42;
 const o2=f.o,dxo=o2.x-f.x,dzo=o2.z-f.z,oLf=dxo*f.fx+dzo*f.fz,oLr=-dxo*f.fz+dzo*f.fx;
 const base=s.hand==='lead'?gl:gr,t=[Math.min(oLf-.08,1.1),(Math.abs(oLr)<.3?oLr:0)+s.tgt[1]*(s.kind==='hook'?1:.2),s.tgt[2]],vv=s.via,sn=Math.sin(Math.PI*ex);
-const pos=[base[0]+(t[0]-base[0])*ex+vv[0]*sn,base[1]+(t[1]-base[1])*ex+vv[1]*sn,base[2]+(t[2]-base[2])*ex+vv[2]*sn];
+let pos=[base[0]+(t[0]-base[0])*ex+vv[0]*sn,base[1]+(t[1]-base[1])*ex+vv[1]*sn,base[2]+(t[2]-base[2])*ex+vv[2]*sn];
+if(f.mc){const tr=f.mc,u=Math.min(1,Math.max(0,p))*(tr.length-1),i0=Math.floor(u),i1=Math.min(tr.length-1,i0+1),w=u-i0,a=tr[i0],b2=tr[i1],x=a[0]+(b2[0]-a[0])*w,y=a[1]+(b2[1]-a[1])*w,z=a[2]+(b2[2]-a[2])*w;
+let pk=.6;for(const q of tr)if(q[2]>pk)pk=q[2];
+const ld=s.hand==='lead',shLf=sLf+(ld?.1:-.1),shLr=(ld?-.19:.19)+sl*.1,sc=clamp((t[0]-shLf)/pk,.3,.78),wk=Math.max(0,Math.min(1,z/pk));
+let mp=[shLf+z*sc,shLr+(ld?-1:1)*x*.62*(1-wk*.5)+wk*(t[1]-shLr)*.5,shH+y*.62+wk*(t[2]-shH)];
+if(s.feint)mp=[base[0]+(mp[0]-base[0])*.42,base[1]+(mp[1]-base[1])*.42,base[2]+(mp[2]-base[2])*.42];
+pos=mp}
 if(s.hand==='lead')gl=pos;else gr=pos;lean=(s.kind==='straight'?.2:.12)*ex;lean2=-(s.kind==='straight'?.05:.08)*ex}
 if(f.pushT>0){const pe=Math.sin(Math.PI*(1-f.pushT/16));gl=[.32+.38*pe,-.14,1.38];gr=[.3+.38*pe,.14,1.36];lean=.1*pe}
 if(cl){gl=[.4,-.15,1.42];gr=[.3,.2,1.4]}
@@ -512,7 +528,7 @@ cam3.lookAt(CAM.pos[0]+CAM.cf[0],CAM.pos[1]+CAM.cf[1],CAM.pos[2]+CAM.cf[2]);
 renderer.render(scene,cam3)}
 
 resize();newMatch('title');
-window.__t={tick:tick,draw:draw,g:()=>g,start:startMatch,tc:tryClinch,tp:tryPush,ss:startSide};
+window.__t={mc:b=>useMC(b),tick:tick,draw:draw,g:()=>g,start:startMatch,tc:tryClinch,tp:tryPush,ss:startSide};
 requestAnimationFrame(loop);
 function testScr(){ctx.fillStyle='rgba(0,0,0,.92)';ctx.fillRect(0,0,W,H);txt('CONTROLLER TEST',W/2,H*.12,H*.07,'#fff','center');txt('Press buttons and move sticks. Circle to exit.',W/2,H*.19,H*.03,'#aaa','center');
 const nm=['X','Circle','Square','Triangle','L1','R1','L2','R2','Create','Options','L3','R3','Up','Down','Left','Right','PS'];let y=H*.3,s=H*.04;

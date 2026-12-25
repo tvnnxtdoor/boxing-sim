@@ -1,5 +1,6 @@
 // tests/bridge.test.mjs - Stage 2B CP2b: the bridge is inert, closed, and fails safe.
-// Nothing here changes index.html. The "wired" tests build a CP2c-style wiring IN MEMORY from the untouched index.html to prove the
+// Nothing here changes index.html. While index.html is the original game, the "wired" tests build a CP2c-style wiring IN MEMORY from it;
+// once ONE explicitly pinned integrated blob is listed in INTEGRATED_BLOBS they use the real file unchanged. Either way they prove the
 // inert bridge cannot change gameplay and that every failure path falls back to the legacy input.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,6 +13,10 @@ import { createGame, recorder, SCENARIOS, GAME_PATH, BRIDGE_PATH } from './harne
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const blobSha = buf => createHash('sha1').update(Buffer.concat([Buffer.from(`blob ${buf.length}\0`), buf])).digest('hex');
+const ORIGINAL_INDEX_BLOB = 'c727556c3859208b103e72ef7ffbf56d0b4c14f4';
+const INTEGRATED_BLOBS = [];  // append the approved integrated index.html blob here AND in tests/parity.test.mjs (empty = only the original is accepted)
+const GAME_BLOB = blobSha(readFileSync(GAME_PATH));
+const INTEGRATED = INTEGRATED_BLOBS.includes(GAME_BLOB);
 const BRIDGE_SRC = readFileSync(BRIDGE_PATH, 'utf8');
 const EXPECTED_API = ['apiVersion', 'flags', 'game', 'inputs', 'pad', 'size', 'camMode', 'setCamMode', 'setCamLabel', 'guardIdx', 'setGuardIdx', 'guardName',
   'spec', 'pickMC', 'startPunch', 'fx', 'tryClinch', 'tryPush', 'startSide', 'startPivot', 'tryTaunt', 'clinchPunch', 'pointers', 'held', 'buttons', 'touchAct', 'ctx', 'txt'];
@@ -149,12 +154,14 @@ const FLAGS_CODE = `const Q=new URLSearchParams(location.search);const FLAGS={le
 const BRIDGE=FLAGS.newin&&!FLAGS.legacy?await import('./input-bridge.js').catch(()=>null):null;let BR=null;`;
 const API_CODE = `function readInputs(){if(BR&&BR.readInputs){try{if(BR.readInputs())return}catch(e){BR=null}}readInputsLegacy()}
 const GAME_API={apiVersion:1,flags:FLAGS,game:()=>g,inputs:()=>I,pad:()=>pad,size:()=>({W:W,H:H}),camMode:()=>camMode,setCamMode:v=>{camMode=v},setCamLabel:v=>{camLabelT=v},guardIdx:()=>pGuard,setGuardIdx:v=>{pGuard=v},guardName:i=>GUARDS[i].n,spec:spx,pickMC:pickMC,startPunch:startPunch,fx:fx,tryClinch:tryClinch,tryPush:tryPush,startSide:startSide,startPivot:startPivot,tryTaunt:tryTaunt,clinchPunch:clinchPunch,pointers:()=>ptrs,held:()=>held,buttons:()=>BTN,touchAct:touchAct,ctx:()=>ctx,txt:txt};
-DEFECT
 if(BRIDGE){try{BR=BRIDGE.create(GAME_API)}catch(e){BR=null}}
 `;
 const once = (s, a) => { assert.equal(s.split(a).length, 2, 'anchor must appear exactly once: ' + a.slice(0, 40)); };
-const wire = (defect = '') => { const html = readFileSync(GAME_PATH, 'utf8'); once(html, CV); once(html, 'function readInputs(){'); once(html, T_ANCHOR);
-  return html.replace(CV, () => FLAGS_CODE + CV).replace('function readInputs(){', () => 'function readInputsLegacy(){').replace(T_ANCHOR, () => API_CODE.replace('DEFECT', defect) + T_ANCHOR); };
+const wire = () => { const html = readFileSync(GAME_PATH, 'utf8');
+  if (INTEGRATED) return html;  // the pinned integrated file is used exactly as committed
+  assert.equal(GAME_BLOB, ORIGINAL_INDEX_BLOB, 'index.html is neither the original nor an explicitly pinned integrated blob: ' + GAME_BLOB);
+  once(html, CV); once(html, 'function readInputs(){'); once(html, T_ANCHOR);
+  return html.replace(CV, () => FLAGS_CODE + CV).replace('function readInputs(){', () => 'function readInputsLegacy(){').replace(T_ANCHOR, () => API_CODE + T_ANCHOR); };
 const counting = ({ create = null, read = null } = {}) => { const c = { creates: 0, reads: 0, hooks: null };
   c.module = { create(api) { c.creates++; if (create) return create(api, B); const h = B.create(api); if (!h) return h; c.hooks = h; return { ...h, readInputs() { c.reads++; return read ? read() : h.readInputs(); } }; } }; return c; };
 const SUBSET = ['jab', 'power', 'clinchPush', 'dpad', 'bufLastWins', 'touchPunch'];
@@ -202,7 +209,7 @@ for (const [label, query, legacy, make] of [
   });
 }
 test('wired: an invalid game API (one member missing) makes create() return null and the game runs legacy, unchanged', async () => {
-  const c = counting(); const html = wire('delete GAME_API.txt;');
+  const c = counting({ create: (api, Bridge) => { const { txt, ...rest } = api; return Bridge.create(rest); } }); const html = wire();
   for (const name of SUBSET.slice(0, 3)) await sameAsPlain(name, { html, query: 'newinput=1', bridge: 'mock', mockBridge: c.module });
   assert.ok(c.creates >= 3); assert.equal(c.reads, 0); assert.match(B.lastError(), /missing txt/);
 });
@@ -220,11 +227,16 @@ test('MUTATION: a bridge hook that writes to game state is caught by the parity 
 
 // ---- 6. frozen files
 const FROZEN = { 'input.mjs': '62b8a0f622da5b043721fd097e65f1715ee4ae82', 'mocap.js': '3713a815a922d3d86d061ef8773178a48d48918c', 'README.md': '0985a1e599285abce408b429217cd6f7445a20ea', 'mocap/index.html': '10f966bbf7c7a12349414f89873a10656ed7cd35' };
-test('frozen files: input.mjs, mocap.js, mocap/ and README.md are byte-identical to the approved blobs; index.html is untouched or already bridge-wired', () => {
+test('frozen files: input.mjs, mocap.js, mocap/ and README.md are byte-identical to the approved blobs; index.html is the original or an explicitly pinned integrated blob', () => {
   for (const [rel, want] of Object.entries(FROZEN)) { const p = join(ROOT, rel);
     if (!existsSync(p)) { assert.equal(process.env.ALLOW_MISSING_FROZEN, '1', rel + ' is missing'); continue; }
     assert.equal(blobSha(readFileSync(p)), want, rel); }
   if (existsSync(join(ROOT, 'mocap'))) assert.deepEqual(readdirSync(join(ROOT, 'mocap')).sort(), ['index.html']);
-  const html = readFileSync(GAME_PATH);
-  assert.ok(blobSha(html) === 'c727556c3859208b103e72ef7ffbf56d0b4c14f4' || html.toString().includes("import('./input-bridge.js')"), 'index.html must be the original until CP2c wires the bridge');
+  assert.ok(GAME_BLOB === ORIGINAL_INDEX_BLOB || INTEGRATED_BLOBS.includes(GAME_BLOB), `index.html blob ${GAME_BLOB} is neither the original nor an explicitly pinned integrated blob`);
+});
+test('index.html pin list: identical to the one in tests/parity.test.mjs (pin in both files or in neither) and made of full hashes other than the original', () => {
+  const m = readFileSync(join(ROOT, 'tests', 'parity.test.mjs'), 'utf8').match(/^const INTEGRATED_BLOBS = (\[[^\]]*\]);/m);
+  assert.ok(m, 'tests/parity.test.mjs declares INTEGRATED_BLOBS');
+  assert.deepEqual(INTEGRATED_BLOBS, JSON.parse(m[1].replace(/'/g, '"')));
+  assert.ok(INTEGRATED_BLOBS.every(b => /^[0-9a-f]{40}$/.test(b) && b !== ORIGINAL_INDEX_BLOB), 'pins must be full blob hashes other than the original');
 });

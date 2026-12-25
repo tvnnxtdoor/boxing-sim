@@ -6,6 +6,10 @@
 <body><canvas id='gl'></canvas><canvas id='c'></canvas><script type='module'>
 const THREE=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js').catch(()=>null);
 if(!THREE){const d=document.createElement('div');d.style.cssText='position:fixed;left:0;top:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;color:#fff;font:18px sans-serif;text-align:center;padding:20px;background:#000;z-index:9';d.textContent='Could not load the 3D engine. Check your connection and reload.';document.body.appendChild(d);throw new Error('three missing')}
+// Stage 2B input bridge (CP2c, inert): requested only by ?newinput=1, never when ?legacyinput=1 is present.
+const FLAGS=Object.freeze((()=>{const q=new URLSearchParams(location.search),pr=q.get('preroll');return{legacy:q.get('legacyinput')==='1',newin:q.get('newinput')==='1',preroll:pr==='0'||pr==='2'||pr==='3'?+pr:null}})());
+const BRIDGE=FLAGS.newin&&!FLAGS.legacy?await import('./input-bridge.js').catch(()=>null):null;
+let BR=null;
 const cv=document.getElementById('c'),ctx=cv.getContext('2d');
 let W=1,H=1,DPR=1,BTN=[],renderer=null,cam3=null;
 const rand=(a,b)=>a+Math.random()*(b-a),clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
@@ -94,7 +98,8 @@ function getPad(){try{const l=navigator.getGamepads?navigator.getGamepads():[];f
 function queuePunch(f,h,k,z){f.buf={s:sp(h,k,z),t:0};lastKey=h+' '+k+' '+z}
 function queueS(f,s){f.buf={s:s,t:0};return s}
 function edge(i,b){return b[i]&&!pad.prev[i]}
-function readInputs(){
+function readInputs(){if(BR){try{if(BR.readInputs&&BR.readInputs()===true)return}catch(e){BR=null}}readInputsLegacy()}
+function readInputsLegacy(){
 const gp=getPad();pad.on=!!gp;const p=g.p,e=g.e;
 if(gp){pad.id=gp.id+' ['+(gp.mapping||'nonstd')+']';
 const b=[];for(let i=0;i<gp.buttons.length;i++){const q=gp.buttons[i];b[i]=!!q&&(q.pressed||q.value>.5)}
@@ -429,8 +434,9 @@ for(let i=0;i<g.msg.length;i++)txt(g.msg[i],W/2,H*.5+i*H*.05,H*.035,'#fff','cent
 if(g.pt<=0)txt('Press X or tap to fight again',W/2,H*.64,H*.04,'#fff','center')}
 if(g.phase==='title')title();
 if(testMode)testScr();
-if(!pad.on&&g.phase!=='title'){touchUI()}
+if(!padOn()&&g.phase!=='title'){touchUI()}
 if(showDbg)dbg();
+hookDraw();
 }
 function touchUI(){
 BTN.forEach(b=>{const on=held[b.id];ctx.fillStyle=on?'rgba(255,255,255,.7)':(b.id==='blk'?'rgba(40,110,200,.55)':b.id==='body'?'rgba(150,60,200,.55)':'rgba(200,40,40,.5)');ctx.beginPath();ctx.arc(b.x+b.w/2,b.y+b.h/2,b.w/2,0,7);ctx.fill();txt(b.label,b.x+b.w/2,b.y+b.h/2+b.w*.07,b.w*.19,'#fff','center')});
@@ -438,7 +444,7 @@ ctx.globalAlpha=.25;txt('MOVE (drag)',W*.12,H*.9,H*.04,'#fff','center');txt('HEA
 for(const id in ptrs){const q=ptrs[id];if(q.kind==='mv'||q.kind==='hd'){ctx.strokeStyle='rgba(255,255,255,.5)';ctx.lineWidth=3;ctx.beginPath();ctx.arc(q.sx,q.sy,W*.04,0,7);ctx.stroke();ctx.beginPath();ctx.arc(q.x,q.y,W*.015,0,7);ctx.stroke()}}}
 function title(){ctx.fillStyle='rgba(0,0,0,.75)';ctx.fillRect(0,0,W,H);
 txt('BOXING SIM',W/2,H*.2,H*.14,'#fff','center');
-const L=['Square jab - Triangle right hand - L1+Square / L1+Triangle hooks - Square+X / Triangle+Circle uppercuts','L2 + punch = body - R1 + punch = power - R2 = guard - tap R2 with a punch = feint','Right stick flick = head - L1 + right flick = sidestep - R1 + left flick = pivot','X clinch - Circle push - D-pad Left guard style - D-pad Right camera - D-pad Down taunt'];
+const L=titleLines()||['Square jab - Triangle right hand - L1+Square / L1+Triangle hooks - Square+X / Triangle+Circle uppercuts','L2 + punch = body - R1 + punch = power - R2 = guard - tap R2 with a punch = feint','Right stick flick = head - L1 + right flick = sidestep - R1 + left flick = pivot','X clinch - Circle push - D-pad Left guard style - D-pad Right camera - D-pad Down taunt'];
 for(let i=0;i<L.length;i++)txt(L[i],W/2,H*.3+i*H*.04,H*.028,'#bbb','center');
 MENU=[];const cw=W*.22,ch=H*.1,gap=W*.02,x0=W/2-(3*cw+2*gap)/2;
 for(let i=0;i<3;i++){const x=x0+i*(cw+gap),y=H*.5;MENU.push({x:x,y:y,w:cw,h:ch,d:i});ctx.fillStyle=i===diff?'#c22':'rgba(255,255,255,.15)';ctx.fillRect(x,y,cw,ch);txt(DIFF[i].n,x+cw/2,y+ch*.62,ch*.4,'#fff','center')}
@@ -453,7 +459,7 @@ txt('L '+I.mx.toFixed(2)+','+I.my.toFixed(2)+'  R '+I.hx.toFixed(2)+','+I.hy.toF
 let bs='';for(let i=0;i<pad.btn.length;i++)if(pad.btn[i])bs+=i+' ';txt('Buttons: '+bs,x,y,s,'#0f0');y+=s*1.1;
 txt('Last: '+lastKey+'  state: '+g.p.state,x,y,s,'#0f0')}
 let last=0,acc=0;
-function loop(t){try{const dt=Math.min(50,t-last);last=t;acc+=dt;fpsT+=dt;fpsN++;if(fpsT>=1000){fps=fpsN;fpsN=0;fpsT=0}
+function loop(t){try{const dt=Math.min(50,t-last);last=t;frameHook(t);acc+=dt;fpsT+=dt;fpsN++;if(fpsT>=1000){fps=fpsN;fpsN=0;fpsT=0}
 let n=0;while(acc>=16.667&&n<4){tick();acc-=16.667;n++}if(n===4)acc=0;draw()}catch(e){showErr(e)}
 requestAnimationFrame(loop)}
 function showErr(e){let d=document.getElementById('err');if(!d){d=document.createElement('pre');d.id='err';d.style.cssText='position:fixed;top:0;left:0;right:0;background:#000c;color:#f66;font-size:12px;z-index:9;white-space:pre-wrap;margin:0;padding:6px';document.body.appendChild(d)}d.textContent='ERROR: '+(e&&e.stack?e.stack:e)}
@@ -558,6 +564,13 @@ cam3.position.set(CAM.pos[0]+(Math.random()-.5)*sh,CAM.pos[1]+(Math.random()-.5)
 cam3.lookAt(CAM.pos[0]+CAM.cf[0],CAM.pos[1]+CAM.cf[1],CAM.pos[2]+CAM.cf[2]);
 renderer.render(scene,cam3)}
 
+// ---- Stage 2B bridge hooks (CP2c). All inert: each is guarded, and any error drops the bridge so the legacy code stays in charge. ----
+function frameHook(t){if(BR){try{if(BR.frame)BR.frame(t)}catch(e){BR=null}}}
+function hookDraw(){if(BR){try{if(BR.draw)BR.draw(ctx,W,H)}catch(e){BR=null}}}
+function padOn(){if(BR){try{if(BR.padOn){const v=BR.padOn();if(typeof v==='boolean')return v}}catch(e){BR=null}}return pad.on}
+function titleLines(){if(BR){try{if(BR.titleLines){const r=BR.titleLines();if(Array.isArray(r)&&r.length>0&&r.length<=5&&r.every(x=>typeof x==='string'))return r}}catch(e){BR=null}}return null}
+let GAME_API=null;
+if(BRIDGE){GAME_API=Object.freeze({apiVersion:1,flags:FLAGS,game:()=>g,inputs:()=>I,pad:()=>pad,size:()=>({W:W,H:H}),camMode:()=>camMode,setCamMode:v=>{camMode=v},setCamLabel:v=>{camLabelT=v},guardIdx:()=>pGuard,setGuardIdx:v=>{pGuard=v},guardName:i=>GUARDS[i].n,spec:spx,pickMC:pickMC,startPunch:startPunch,fx:fx,tryClinch:tryClinch,tryPush:tryPush,startSide:startSide,startPivot:startPivot,tryTaunt:tryTaunt,clinchPunch:clinchPunch,pointers:()=>ptrs,held:()=>held,buttons:()=>BTN,touchAct:touchAct,ctx:()=>ctx,txt:txt});try{BR=BRIDGE.create(GAME_API)||null}catch(e){BR=null}}
 resize();newMatch('title');
 window.__t={pose:pose,mc:b=>useMC(b),tick:tick,draw:draw,g:()=>g,start:startMatch,tc:tryClinch,tp:tryPush,ss:startSide};
 requestAnimationFrame(loop);

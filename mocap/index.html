@@ -1,0 +1,21 @@
+<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Mocap Test</title>
+<style>body{margin:0;background:#0b0b12;color:#fff;font-family:-apple-system,Helvetica,Arial,sans-serif;padding:12px}button{background:#c22;color:#fff;border:0;border-radius:10px;padding:12px 16px;font-size:16px;margin:4px 6px 4px 0}#log{white-space:pre-wrap;font-size:12px;color:#7f7;background:#14141f;border-radius:8px;padding:8px;margin:8px 0;min-height:60px}canvas{width:100%;background:#101018;border-radius:8px}textarea{width:100%;height:120px;background:#101018;color:#ccc;border:1px solid #333;border-radius:8px;font-size:11px}</style></head>
+<body><h2 style='margin:4px 0'>Mocap test</h2><div>Loads real boxing clips from the CMU database, finds each punch and shows its hand path. White = straights, orange = hooks, cyan = uppercuts.</div>
+<button id='go'>Load boxing clips</button><button id='copy'>Copy result</button><div id='log'>Ready.</div><canvas id='cv' width='900' height='420'></canvas><textarea id='out' readonly></textarea>
+<script type='module'>
+import {loadClip,parseBVH,extract,merge} from '../mocap.js';
+const CL=[['14_01','14'],['14_02','14'],['14_03','14'],['13_17','13'],['13_18','13']];
+const $=id=>document.getElementById(id),log=s=>{$('log').textContent+='\n'+s};
+const urls=c=>['https://cdn.jsdelivr.net/gh/Shriinivas/cmubvh/Sequence-010-014/'+c[1]+'/Data/'+c[0]+'.zip','https://raw.githubusercontent.com/Shriinivas/cmubvh/master/Sequence-010-014/'+c[1]+'/Data/'+c[0]+'.zip','https://raw.githubusercontent.com/Shriinivas/cmubvh/main/Sequence-010-014/'+c[1]+'/Data/'+c[0]+'.zip'];
+let ALL=null;
+$('go').onclick=async()=>{$('log').textContent='Starting...';let all={lead:{straight:[],hook:[],upper:[]},rear:{straight:[],hook:[],upper:[]}};
+for(const c of CL){let txt=null;for(const u of urls(c)){try{log('Downloading '+c[0]+' ...');txt=await loadClip(u);break}catch(e){log('  failed: '+e.message)}}
+if(!txt){log('Skipped '+c[0]);continue}
+try{const b=parseBVH(txt);log(c[0]+': '+b.rows.length+' frames, '+b.J.length+' joints');const r=extract(b);log('  punches found: '+r.info.length+' ('+r.info.map(i=>i.hand[0]+':'+i.kind[0]).join(' ')+')');merge(all,r.bank)}catch(e){log('  parse error: '+e.message)}}
+ALL=all;const n=h=>['straight','hook','upper'].map(k=>k+' '+all[h][k].length).join(', ');log('TOTAL lead: '+n('lead'));log('TOTAL rear: '+n('rear'));draw(all);$('out').value=JSON.stringify(all)};
+$('copy').onclick=()=>{$('out').select();document.execCommand('copy');log('Copied.')};
+function draw(all){const cv=$('cv'),x=cv.getContext('2d');x.clearRect(0,0,900,420);const col={straight:'#fff',hook:'#f90',upper:'#0df'};
+const pan=(ox,w,ix,iy,lab)=>{x.strokeStyle='#333';x.strokeRect(ox,10,w,400);x.fillStyle='#888';x.font='14px sans-serif';x.fillText(lab,ox+8,28);
+for(const h of ['lead','rear'])for(const k of ['straight','hook','upper'])for(const tr of all[h][k]){x.strokeStyle=col[k];x.globalAlpha=h==='lead'?.55:.3;x.beginPath();tr.forEach((p,i)=>{const px=ox+w*.5+p[ix]*w*.4*(ix===2?1:1),py=210-p[iy]*160;i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()}x.globalAlpha=1};
+pan(10,430,2,1,'Side view (forward to the right, up is up)');pan(460,430,2,0,'Top view (forward to the right)')}
+</script></body></html>

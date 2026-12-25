@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import {
   InputHandler, TouchAdapter, TOUCH_LAYOUT, PROFILES, GUARD_STYLES, DEFAULT_CONFIG,
-  applyDeadzone, clampConfig, detectProfile,
+  applyDeadzone, clampConfig, detectProfile, REQUIRED_BUTTONS,
 } from '../input.mjs';
 
 const PS5_ID = 'DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)';
@@ -608,16 +608,15 @@ test('input.mjs is self-contained: no imports, no Three.js, no DOM, no wall-cloc
   assert.doesNotMatch(src, /\b(hp|stamina|damage|health|fighter)\b\s*[-+*\/]?=[^=]/i);
 });
 
-test('touch adapter: logical taps share the same pipeline; unmapped buttons are reported not guessed', () => {
+test('touch adapter: logical taps share the same pipeline; unknown buttons are reported not guessed', () => {
   const h = new InputHandler(); const t = new TouchAdapter(h);
   const log = [];
   t.press('jab'); log.push(...t.update(0)); t.release('jab'); log.push(...t.update(60));
   t.press('lup'); log.push(...t.update(100)); t.release('lup'); log.push(...t.update(160));
   const s = log.filter(e => e.type === 'strike');
   assert.deepEqual(s.map(x => x.kind), ['straight', 'upper']);
-  assert.equal(t.press('push'), false);
+  assert.equal(t.press('bogus'), false);
   assert.equal(h.update(200, null).filter(e => e.type === 'unsupported' && e.code === 'touch-button-unmapped').length, 1);
-  assert.equal(TOUCH_LAYOUT.push, null);
 });
 
 test('touch adapter: BLOCK + BODY gives body guard; shared logical buttons are reference counted', () => {
@@ -627,4 +626,196 @@ test('touch adapter: BLOCK + BODY gives body guard; shared logical buttons are r
   t.press('lup'); t.press('rup'); t.release('lup');
   assert.equal(t.snapshot().buttons.l1, true);
   t.release('rup'); assert.equal(t.snapshot().buttons.l1, false);
+});
+
+// ================================================================ Stage 2A.1 regression tests
+// ---- 1. feint chord window
+test('2A.1 feint chord: R2 at 44/45ms after the strike press is a chord feint, 46ms is not', () => {
+  for (const [dt, n] of [[0, 1], [44, 1], [45, 1], [46, 0]]) {
+    const r = new Rig();
+    r.at(0, { press: ['west'] }); r.at(dt, { press: ['r2'] });
+    assert.equal(r.of('feint').length, n, `R2 at ${dt}ms`);
+    if (n) assert.equal(r.of('feint')[0].source, 'chord');
+  }
+});
+
+test('2A.1 feint chord: a pending strike does not qualify just because it is uncommitted', () => {
+  const r = new Rig();
+  r.at(0, { press: ['west'] }); r.at(100, { press: ['r2'] }); // heavy not committed until 120ms
+  assert.equal(r.of('feint').length, 0);
+  r.at(200, { release: ['west'] });
+  const s = r.of('strike');
+  assert.equal(s.length, 1); assert.equal(s[0].feintRequestedAt, null);
+});
+
+test('2A.1 feint chord: outside the window the punchProgress rule applies (0.3 feint, 0.5 none)', () => {
+  let r = new Rig();
+  r.at(0, { press: ['west'], ctx: { punchProgress: 0.3 } }); r.at(100, { press: ['r2'] });
+  assert.equal(r.of('feint').length, 1); assert.equal(r.of('feint')[0].source, 'startup');
+  r = new Rig();
+  r.at(0, { press: ['west'], ctx: { punchProgress: 0.5 } }); r.at(100, { press: ['r2'] });
+  assert.equal(r.of('feint').length, 0);
+});
+
+test('2A.1 feint chord: window is configurable (40ms: 40 yes, 41 no)', () => {
+  for (const [dt, n] of [[40, 1], [41, 0]]) {
+    const r = new Rig('ps5', { handler: { config: { chordGraceMs: 40 } } });
+    r.at(0, { press: ['west'] }); r.at(dt, { press: ['r2'] });
+    assert.equal(r.of('feint').length, n, `R2 at ${dt}ms`);
+  }
+});
+
+test('2A.1 feint fallback: recent-strike fallback only without punchProgress, and it never targets the stale pending strike', () => {
+  let r = new Rig();
+  r.at(0, { press: ['west'] }); r.at(50, { release: ['west'] });       // A commits at 50
+  r.at(100, { press: ['north'] });                                      // B pending (outside window at 200)
+  r.at(200, { press: ['r2'] });
+  const f = r.of('feint');
+  assert.equal(f.length, 1); assert.equal(f[0].source, 'recentStrike');
+  assert.equal(f[0].strikeId, r.of('strike')[0].id);
+  r = new Rig();
+  r.at(0, { press: ['west'] }); r.at(50, { release: ['west'] });
+  r.at(100, { press: ['north'], ctx: { punchProgress: 0.9 } }); r.at(200, { press: ['r2'] });
+  assert.equal(r.of('feint').length, 0);
+});
+
+test('2A.1 feint chord: with two pending strikes only the one inside the window is targeted', () => {
+  const r = new Rig();
+  r.at(0, { press: ['west'] }); r.at(30, { press: ['north'] }); r.at(70, { press: ['r2'] }); // north is 40ms old, west is 70ms old
+  const f = r.of('feint');
+  assert.equal(f.length, 1);
+  r.at(200, { release: ['west', 'north'] });
+  const byBtn = Object.fromEntries(r.of('strike').map(s => [s.button, s]));
+  assert.equal(f[0].strikeId, byBtn.north.id);
+  assert.equal(byBtn.west.feintRequestedAt, null);
+});
+
+// ---- 2. non-standard mapping validation
+const FULL = { south: 10, east: 11, west: 12, north: 13, l1: 14, r1: 15, l2: 16, r2: 17, up: 18, down: 19, left: 20, right: 21 };
+
+function oddPad(handlerOpts, press = []) {
+  const r = new Rig('generic', { handler: handlerOpts, buttons: 24, mapping: '', id: 'Mystery Pad' });
+  press.forEach(i => r.raw.add(i));
+  return r;
+}
+
+test('2A.1 mapping: no override on a non-standard pad is rejected and lists every missing button', () => {
+  const r = oddPad({}, [2]); r.at(0); r.at(80); r.raw.delete(2); r.at(100);
+  const u = r.of('unsupported')[0];
+  assert.equal(u.code, 'nonstandard-mapping');
+  assert.deepEqual(u.missing, [...REQUIRED_BUTTONS]);
+  assert.equal(r.of('strike').length, 0);
+});
+
+test('2A.1 mapping: camera-only override does not make the rest of a non-standard pad look supported', () => {
+  const r = oddPad({ buttons: { camera: 22 } }, [2, 22]);
+  r.at(0); r.at(50); r.raw.delete(2); r.raw.delete(22); r.at(100);
+  assert.equal(r.of('strike').length, 0);
+  assert.equal(r.of('camera').length, 0);
+  const u = r.of('unsupported')[0];
+  assert.equal(u.code, 'nonstandard-mapping');
+  assert.ok(u.missing.includes('west') && !u.missing.includes('camera'));
+});
+
+test('2A.1 mapping: partial combat override is rejected and names exactly the missing buttons', () => {
+  const partial = { south: 10, east: 11, west: 12, north: 13, l1: 14, r1: 15, l2: 16, r2: 17 }; // no d-pad
+  const r = oddPad({ buttons: partial }, [12]);
+  r.at(0); r.at(70); r.raw.delete(12); r.at(100);
+  assert.equal(r.of('strike').length, 0);
+  assert.deepEqual(r.of('unsupported')[0].missing, ['up', 'down', 'left', 'right']);
+});
+
+test('2A.1 mapping: invalid (negative / non-integer) override indices count as missing', () => {
+  const r = oddPad({ buttons: { ...FULL, west: -1, north: 2.5 } });
+  r.at(0);
+  assert.deepEqual(r.of('unsupported')[0].missing, ['west', 'north']);
+});
+
+test('2A.1 mapping: complete override works on a non-standard pad and uses only the supplied indices', () => {
+  const r = oddPad({ buttons: FULL }, [12]);              // west on custom index 12
+  r.at(0); r.raw.delete(12); r.at(60);
+  const s = r.of('strike');
+  assert.equal(s.length, 1); assert.equal(s[0].button, 'west'); assert.equal(s[0].kind, 'straight');
+  assert.equal(r.of('unsupported').some(e => e.code === 'nonstandard-mapping'), false);
+  // standard index 2 (which would be "west" on a standard pad) is NOT used
+  const q = oddPad({ buttons: FULL }, [2]); q.at(0); q.raw.delete(2); q.at(60);
+  assert.equal(q.of('strike').length, 0);
+});
+
+test('2A.1 mapping: complete override does not silently assign optional buttons (start, camera)', () => {
+  const r = oddPad({ buttons: FULL }, [9, 8]);   // the standard Options/Menu and View/Create positions
+  r.at(0); r.at(50);
+  assert.equal(r.of('pause').length, 0); assert.equal(r.of('camera').length, 0);
+  assert.equal(r.of('unsupported').filter(e => e.code === 'camera-unmapped').length, 1);
+  const c = oddPad({ buttons: { ...FULL, camera: 22 } }, [22]); c.at(0); c.raw.delete(22); c.at(50);
+  assert.equal(c.of('camera').length, 1);
+});
+
+test('2A.1 mapping: sticks on a non-standard pad stay at rest unless axes are configured', () => {
+  let r = oddPad({ buttons: FULL }); r.axes = [0, 0, 0, 0, 0, 1, 0]; r.at(0);
+  assert.equal(r.h.getSnapshot().move.mag, 0);
+  assert.equal(r.of('unsupported').filter(e => e.code === 'nonstandard-axes-unmapped').length, 1);
+  r = oddPad({ buttons: FULL, axes: { lx: 5, ly: 6, rx: 0, ry: 1 } }); r.axes = [0, 0, 0, 0, 0, 1, 0]; r.at(0);
+  assert.equal(r.h.getSnapshot().move.x, 1);
+  assert.equal(r.of('unsupported').some(e => e.code === 'nonstandard-axes-unmapped'), false);
+});
+
+test('2A.1 mapping: explicit allowStandardFallback opt-in uses standard indices and reports that it is a guess', () => {
+  const r = oddPad({ allowStandardFallback: true }, [2]);
+  r.at(0); r.raw.delete(2); r.at(60);
+  assert.equal(r.of('strike').length, 1);
+  const u = r.of('unsupported').filter(e => e.code === 'nonstandard-mapping-fallback');
+  assert.equal(u.length, 1);
+  const q = oddPad({ allowStandardFallback: false }, [2]); q.at(0); q.raw.delete(2); q.at(60);
+  assert.equal(q.of('strike').length, 0);
+});
+
+test('2A.1 mapping: standard-mapping pads are unaffected by a partial override', () => {
+  const r = new Rig('xbox', { handler: { buttons: { west: 14 } }, buttons: 17 });
+  r.raw.add(14); r.at(0); r.raw.delete(14); r.at(80);
+  assert.equal(r.of('strike')[0].button, 'west');
+  assert.equal(r.of('unsupported').length, 0);
+});
+
+// ---- 3. touch capabilities
+test('2A.1 touch: PUSH, SIDE L and SIDE R are all mapped (no null entries in the layout)', () => {
+  for (const id of ['push', 'sidel', 'sider']) assert.ok(Array.isArray(TOUCH_LAYOUT[id]) && TOUCH_LAYOUT[id].length === 1, id);
+  assert.deepEqual(Object.entries(TOUCH_LAYOUT).filter(([, v]) => !v), []);
+});
+
+test('2A.1 touch: SIDE L / SIDE R emit left/right sidesteps once per tap, no strikes', () => {
+  const h = new InputHandler(); const t = new TouchAdapter(h); const log = [];
+  t.press('sidel'); log.push(...t.update(0)); log.push(...t.update(16)); t.release('sidel'); log.push(...t.update(32));
+  t.press('sider'); log.push(...t.update(100)); t.release('sider'); log.push(...t.update(116)); log.push(...t.update(300));
+  const s = log.filter(e => e.type === 'sidestep');
+  assert.deepEqual(s.map(e => e.direction), ['left', 'right']);
+  assert.ok(s.every(e => e.source === 'touch'));
+  assert.equal(log.filter(e => e.type === 'strike' || e.type === 'lunge').length, 0);
+});
+
+test('2A.1 touch: PUSH is contextual - push-off in a clinch, neutral push otherwise, never a rear hook', () => {
+  let h = new InputHandler(); let t = new TouchAdapter(h); let log = [];
+  t.press('push'); log.push(...t.update(0, { clinched: true })); t.release('push'); log.push(...t.update(60, { clinched: true })); log.push(...t.update(300, { clinched: true }));
+  assert.deepEqual(log.filter(e => e.type === 'pushOff' || e.type === 'push' || e.type === 'strike').map(e => e.type), ['pushOff']);
+  h = new InputHandler(); t = new TouchAdapter(h); log = [];
+  t.press('push'); log.push(...t.update(0, { clinched: false })); t.release('push'); log.push(...t.update(60)); log.push(...t.update(300));
+  assert.deepEqual(log.filter(e => e.type === 'pushOff' || e.type === 'push' || e.type === 'strike').map(e => e.type), ['push']);
+  assert.equal(log.find(e => e.type === 'push').context, 'neutral');
+});
+
+test('2A.1 touch: push and sidestep buttons do not conflict with strike or hook buttons pressed together', () => {
+  const h = new InputHandler(); const t = new TouchAdapter(h); const log = [];
+  t.press('rhook'); t.press('sidel'); log.push(...t.update(0)); t.release('rhook'); t.release('sidel'); log.push(...t.update(70));
+  assert.equal(log.filter(e => e.type === 'strike').length, 1);
+  assert.equal(log.find(e => e.type === 'strike').button, 'east');
+  assert.equal(log.filter(e => e.type === 'sidestep').length, 1);
+  assert.equal(log.filter(e => e.type === 'push' || e.type === 'pushOff').length, 0);
+});
+
+test('2A.1 touch: gamepad polling never produces the virtual touch buttons', () => {
+  const r = new Rig('ps5');
+  for (let i = 0; i < 18; i++) r.raw.add(i);
+  r.at(0); r.at(50);
+  assert.equal(r.of('push').length, 0);
+  assert.equal(r.log.filter(e => e.type === 'sidestep' && e.source === 'touch').length, 0);
 });

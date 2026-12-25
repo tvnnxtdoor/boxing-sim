@@ -52,7 +52,12 @@ export const DEFAULT_STRIKE_TABLE = Object.freeze({
 });
 
 const STRIKE_BUTTONS = ['west', 'north', 'south', 'east'];
-const ALL_BUTTONS = ['south', 'east', 'west', 'north', 'l1', 'r1', 'l2', 'r2', 'start', 'l3', 'r3', 'up', 'down', 'left', 'right', 'camera'];
+// 'push', 'sidestepLeft' and 'sidestepRight' are virtual (touch-only) logical buttons; no gamepad index maps to them.
+const ALL_BUTTONS = ['south', 'east', 'west', 'north', 'l1', 'r1', 'l2', 'r2', 'start', 'l3', 'r3', 'up', 'down', 'left', 'right', 'camera', 'push', 'sidestepLeft', 'sidestepRight'];
+// A non-standard controller must explicitly supply all of these (see opts.buttons) or opt in to standard fallback.
+export const REQUIRED_BUTTONS = Object.freeze(['south', 'east', 'west', 'north', 'l1', 'r1', 'l2', 'r2', 'up', 'down', 'left', 'right']);
+const STD_AXES = Object.freeze({ lx: 0, ly: 1, rx: 2, ry: 3 });
+const validIndex = v => Number.isInteger(v) && v >= 0;
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
@@ -90,6 +95,9 @@ export class InputHandler {
     this.cfg = clampConfig(opts.config);
     this.profileSetting = opts.profile || 'auto';   // 'auto' | 'ps5' | 'xbox' | 'generic'
     this.overrides = { ...(opts.buttons || {}) };    // e.g. { camera: 17 } - configurable button indices
+    this.axesOverride = { ...(opts.axes || {}) };    // e.g. { lx: 0, ly: 1, rx: 3, ry: 4 } - needed for non-standard pads
+    // Explicit opt-in: on a non-standard pad, fill unspecified buttons/axes from the standard layout (a guess).
+    this.allowStandardFallback = opts.allowStandardFallback === true;
     this.reset();
   }
 
@@ -170,11 +178,26 @@ export class InputHandler {
     const { key, profile } = this._resolveProfile(gp);
     if (this._profileKey !== key) { this._profileKey = key; }
     const standard = gp.mapping === 'standard'; // browsers report '' for non-standard layouts
-    if (!standard && Object.keys(this.overrides).length === 0) {
-      this._report('nonstandard-mapping', { mapping: gp.mapping, profile: key });
-      return out; // do not guess at an unknown layout
+    let idx, axisMap;
+    if (standard) {
+      idx = { ...profile.buttons, ...this.overrides };
+      axisMap = { ...STD_AXES, ...this.axesOverride };
+    } else if (this.allowStandardFallback) {
+      this._report('nonstandard-mapping-fallback', { mapping: gp.mapping, profile: key, note: 'unspecified buttons/axes use the standard layout (unverified)' });
+      idx = { ...profile.buttons, ...this.overrides };
+      axisMap = { ...STD_AXES, ...this.axesOverride };
+    } else {
+      // Never let a partial override authorize standard-index guesses for the remaining buttons.
+      const missing = REQUIRED_BUTTONS.filter(nm => !validIndex(this.overrides[nm]));
+      if (missing.length) {
+        this._report('nonstandard-mapping', { mapping: gp.mapping, profile: key, missing });
+        return out;
+      }
+      idx = { ...this.overrides };
+      const need = ['lx', 'ly', 'rx', 'ry'];
+      axisMap = need.every(k => validIndex(this.axesOverride[k])) ? { ...this.axesOverride } : null;
+      if (!axisMap) this._report('nonstandard-axes-unmapped', { mapping: gp.mapping, profile: key, note: 'sticks stay at rest; configure axes {lx,ly,rx,ry}' });
     }
-    const idx = { ...profile.buttons, ...this.overrides };
     const n = (gp.buttons && gp.buttons.length) || 0;
     const th = this.cfg.analogPressThreshold;
     for (const name of ALL_BUTTONS) {
@@ -190,9 +213,11 @@ export class InputHandler {
       const b = gp.buttons[i];
       out.buttons[name] = !!b && (b.pressed === true || (typeof b.value === 'number' && b.value >= th));
     }
-    const ax = gp.axes || [];
-    out.left = { x: ax[0] || 0, y: ax[1] || 0 };
-    out.right = { x: ax[2] || 0, y: ax[3] || 0 };
+    if (axisMap) {
+      const ax = gp.axes || [];
+      out.left = { x: ax[axisMap.lx] || 0, y: ax[axisMap.ly] || 0 };
+      out.right = { x: ax[axisMap.rx] || 0, y: ax[axisMap.ry] || 0 };
+    }
     return out;
   }
 
@@ -269,6 +294,10 @@ export class InputHandler {
     if (pressed('left')) this._cycleStyle(now, -1);
     if (pressed('right')) this._cycleStyle(now, +1);
     if (pressed('camera')) this._pushEvent('camera', now, {});
+    // touch-only virtual buttons: deliberate logical actions, never mapped onto strike buttons
+    if (pressed('push')) { if (ctx.clinched) this._pushEvent('pushOff', now, { button: 'push' }); else this._pushEvent('push', now, { context: 'neutral' }); }
+    if (pressed('sidestepLeft')) this._pushEvent('sidestep', now, { direction: 'left', source: 'touch' });
+    if (pressed('sidestepRight')) this._pushEvent('sidestep', now, { direction: 'right', source: 'touch' });
     if (pressed('start')) this._pushEvent('pause', now, {});
 
     this._resolveR1(now, down('r1'));
@@ -294,7 +323,9 @@ export class InputHandler {
 
   _feint(now) {
     const cfg = this.cfg, ctx = this._ctx;
-    const pend = this._pending[this._pending.length - 1];
+    // Only a strike pressed within the chord grace window qualifies; merely being uncommitted is not enough.
+    const inWindow = this._pending.filter(p => now - p.t0 <= cfg.chordGraceMs);
+    const pend = inWindow[inWindow.length - 1];
     if (pend) { pend.feintAt = now; this._pushEvent('feint', now, { source: 'chord', strikeId: pend.id }); return; }
     if (ctx.punchProgress != null) {
       if (ctx.punchProgress >= 0 && ctx.punchProgress <= cfg.feintMaxProgress)
@@ -384,12 +415,13 @@ export class InputHandler {
 }
 
 // ---------- touch adapter (interface only; not wired into the game) ----------
-// Existing touch button ids -> logical buttons. null = no safe equivalent yet: reported, never guessed.
+// Existing touch button ids -> logical buttons. PUSH, SIDE L and SIDE R use virtual logical buttons so they can
+// never collide with the strike buttons. Unknown ids are reported, never guessed.
 export const TOUCH_LAYOUT = Object.freeze({
   jab: ['west'], cross: ['north'], lhook: ['south'], rhook: ['east'],
   lup: ['l1', 'west'], rup: ['l1', 'north'],
   blk: ['r2'], body: ['l2'], clinch: ['r1'],
-  push: null, sidel: null, sider: null,
+  push: ['push'], sidel: ['sidestepLeft'], sider: ['sidestepRight'],
 });
 
 export class TouchAdapter {

@@ -9,7 +9,8 @@ export const GAME_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'in
 // [name, text in the game, replacement, kind]. 'required' = needed to run in Node. 'observe' = read-only accessors.
 // 'noai' = an opt-in switch that does nothing unless window.__NOAI is set.
 const HOOKS = `HK:{I:()=>I,pad:()=>pad,cam:()=>camMode,guard:()=>pGuard,ptrs:()=>ptrs,held:()=>held,BTN:()=>BTN,diff:()=>diff,
-setDiff:v=>{diff=v},startPunch:startPunch,spx:spx,sp:sp,readInputs:readInputs,touchAct:touchAct,lastKey:()=>lastKey,W:()=>W,H:()=>H},`;
+setDiff:v=>{diff=v},startPunch:startPunch,spx:spx,sp:sp,readInputs:readInputs,touchAct:touchAct,lastKey:()=>lastKey,W:()=>W,H:()=>H,
+X:()=>({I,pad,held,ptrs,lastKey,camLabelT,showDbg,testMode,diff,camMode,pGuard})},`;
 export const REWRITES = [
   ['three', "const THREE=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js').catch(()=>null);", 'const THREE=globalThis.__THREE;', 'required'],
   ['mocap', "import('./mocap.js')", "Promise.reject(new Error('mocap disabled in harness'))", 'required'],
@@ -44,11 +45,66 @@ const SKIP = new Set(['o', 'trail', 'sm', 'ft', 'mc', 'cur', 'a', 'b']);
 const rep = (k, v) => (SKIP.has(k) ? undefined : v);
 function fnv(s) { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); } return (h >>> 0).toString(36); }
 
-const GLOBAL_KEYS = ['window', 'document', 'navigator', 'localStorage', 'requestAnimationFrame', '__THREE', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'addEventListener', '__NOAI', '__AUTO', '__t'];
+
+// ---- CP1.1: complete per-tick state (traceFull) --------------------------------------------------------------------
+// The existing trace() above is unchanged; the v1 baseline digests are computed from it.
+// RENDER_KEYS: fighter fields written only by draw()/pose() (joint smoothing 'sm', foot planting 'ft', and its previous-position
+// copy 'px'/'pz'). The game's tick() never reads them, so they are render state, not gameplay state.
+// ALLOWED_NEW: the ONLY fields allowed to be absent from comparisons. They are new Revision 5 fields that the original game
+// does not have; a test proves none of these names exist in the original game's state, so excluding them cannot hide
+// original gameplay state. Any other new key must show up as a difference.
+export const RENDER_KEYS = new Set(['sm', 'ft', 'px', 'pz']);
+export const ALLOWED_NEW = Object.freeze({ game: ['paused'], fighter: ['loose', 'stance', 'sid'] });
+const isFighter = v => v && typeof v === 'object' && 'col' in v && 'gl' in v && 'skin' in v && 'hp' in v;
+function plain(v, kind, top = false) {
+  if (v === null || v === undefined) return v === undefined ? undefined : null;
+  if (typeof v === 'function') return undefined;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : String(v);
+  if (typeof v !== 'object') return v;
+  if (!top && isFighter(v)) return { ref: v.id };
+  if (Array.isArray(v)) return v.map(x => { const y = plain(x, null); return y === undefined ? null : y; });
+  const o = {};
+  for (const k of Object.keys(v)) {
+    if (kind === 'fighter' && (RENDER_KEYS.has(k) || ALLOWED_NEW.fighter.includes(k))) continue;
+    if (kind === 'game' && ALLOWED_NEW.game.includes(k)) continue;
+    if (k === 'mc') { o[k] = !!v[k]; continue; }
+    const x = kind === 'game' && (k === 'p' || k === 'e') ? plain(v[k], 'fighter', true) : plain(v[k], null);
+    if (x !== undefined) o[k] = x;
+  }
+  return o;
+}
+const ALLOWED_NAMES = new Set([...ALLOWED_NEW.game, ...ALLOWED_NEW.fighter]);
+
+/** Pure helpers for reports. */
+export function diffObjects(a, b, path = '', out = [], limit = 12) {
+  if (out.length >= limit) return out;
+  const ao = a && typeof a === 'object', bo = b && typeof b === 'object';
+  if (ao && bo) { for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) diffObjects(a[k], b[k], path ? path + '.' + k : k, out, limit); }
+  else if (!Object.is(a, b)) out.push({ path, a, b });
+  return out;
+}
+/** Given baseline and observed checkpoint lists (every `every` ticks), returns the tick window of the first mismatch, or null. */
+export function chainWindow(want, got, every = 10) {
+  const n = Math.max(want.length, got.length);
+  for (let i = 0; i < n; i++) if (want[i] !== got[i]) return { fromTick: i * every + 1, toTick: (i + 1) * every, checkpoint: i };
+  return null;
+}
+/** Key-set check: nothing from the original schema may disappear and nothing undocumented may appear. */
+export function schemaProblems(observed, schema) {
+  const problems = [];
+  for (const kind of ['g', 'f']) {
+    const allowed = new Set(kind === 'g' ? ALLOWED_NEW.game : [...ALLOWED_NEW.fighter, ...RENDER_KEYS]);
+    for (const k of schema[kind]) if (!observed[kind].includes(k)) problems.push(`removed ${kind}.${k}`);
+    for (const k of observed[kind]) if (!schema[kind].includes(k) && !allowed.has(k)) problems.push(`undocumented new ${kind}.${k}`);
+  }
+  return problems;
+}
+
+const GLOBAL_KEYS = ['location', 'window', 'document', 'navigator', 'localStorage', 'requestAnimationFrame', '__THREE', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'addEventListener', '__NOAI', '__AUTO', '__t'];
 
 /** Creates one isolated game instance. Only one instance may be alive at a time; call dispose() when done. */
 export async function createGame(opts = {}) {
-  const { seed = 1, noAI = true, hooks = true, size = [844, 390], html = null, noaiRewrite = true } = opts;
+  const { seed = 1, noAI = true, hooks = true, size = [844, 390], html = null, noaiRewrite = true, legacy = false, query = '', inject = [], keepTrace = false, onTick = null } = opts;
   const { src, applied } = applyRewrites(extractScript(html ?? readFileSync(GAME_PATH, 'utf8')), { hooks, noai: noaiRewrite });
   const saved = {}; for (const k of GLOBAL_KEYS) saved[k] = Object.getOwnPropertyDescriptor(globalThis, k);
   const setG = (k, v) => Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
@@ -62,19 +118,31 @@ export async function createGame(opts = {}) {
   setG('innerWidth', size[0]); setG('innerHeight', size[1]); setG('devicePixelRatio', 3);
   setG('addEventListener', (t, fn) => { (listeners[t] ||= []).push(fn); });
   setG('__NOAI', !!noAI); setG('__AUTO', false);
-  const realRandom = Math.random; Math.random = mulberry32(seed);
+  // legacy/query support for future checkpoints: the game may read location.search (the original game does not)
+  setG('location', { search: (legacy ? '?legacyinput=1' : '') + (query ? (legacy ? '&' : '?') + query.replace(/^\?/, '') : ''), href: 'http://harness/' });
+  const realRandom = Math.random; const rng = mulberry32(seed); let draws = 0; Math.random = () => { draws++; return rng(); };
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const T = await new AsyncFunction(src + ';return window.__t')();
   const HK = T.HK;
   const G = {
-    T, HK, applied, listeners,
+    T, HK, applied, listeners, ticks: 0, chain: '', cp: [], log: [], rngLog: [], keys: { g: new Set(), f: new Set() },
+    location: () => globalThis.location, rngCount: () => draws,
     g: () => T.g(),
     setPad(buttons = [], axes = [0, 0, 0, 0], buttonCount = 18) {
       const b = Array.from({ length: buttonCount }, (_, i) => ({ pressed: buttons.includes(i), value: buttons.includes(i) ? 1 : 0 }));
       state.pad = { connected: true, id: PAD_ID, mapping: 'standard', buttons: b, axes: [...axes] };
     },
     disconnect() { state.pad = null; },
-    tick(n = 1, o = {}) { for (let i = 0; i < n; i++) { T.tick(); if (o.draw) T.draw(); } },
+    tick(n = 1, o = {}) {
+      for (let i = 0; i < n; i++) {
+        T.tick(); if (o.draw) T.draw(); G.ticks++;
+        for (const inj of inject) if (inj.at === G.ticks) inj.fn(T.g(), G);   // test-only mutation hook, applied before the tick is captured
+        const s = G.traceFull(); G.chain = fnv(G.chain + '|' + fnv(s)); if (G.ticks % 10 === 0) G.cp.push(G.chain);
+        if (keepTrace) { G.log.push(s); G.rngLog.push(draws); }
+        const g = T.g(); for (const k of Object.keys(g)) G.keys.g.add(k); for (const f of [g.p, g.e]) for (const k of Object.keys(f)) G.keys.f.add(k);
+        if (onTick) onTick(G);
+      }
+    },
     pointer(type, id, x, y) { for (const fn of listeners[type] || []) fn({ pointerId: id, clientX: x, clientY: y, preventDefault() {} }); },
     trace() {
       const g = T.g();
@@ -82,6 +150,14 @@ export async function createGame(opts = {}) {
         cam: HK ? HK.cam() : null, guard: HK ? HK.guard() : null, p: g.p, e: g.e }, rep);
     },
     digest() { return fnv(G.trace()); },
+    /** v1 format with only the documented new fields removed; equals trace() on the original game (proved by a test). */
+    traceCompat() {
+      const g = T.g(); const drop = function (k, v) { return SKIP.has(k) || ((this === g || this === g.p || this === g.e) && ALLOWED_NAMES.has(k)) ? undefined : v; };
+      return JSON.stringify({ t: g.t, phase: g.phase, pt: g.pt, rt: g.rt, hs: g.hs, round: g.round, tot: g.tot, shake: g.shake, cl: g.cl ? { t: g.cl.t, dur: g.cl.dur } : null,
+        cam: HK ? HK.cam() : null, guard: HK ? HK.guard() : null, p: g.p, e: g.e }, drop);
+    },
+    /** Complete per-tick simulation state: all of g (effects, particles, clinch, messages, scores) both fighters, and the input globals. */
+    traceFull() { const g = T.g(); return JSON.stringify({ g: plain(g, 'game', true), x: HK ? plain(HK.X(), null) : null }); },
     dispose() {
       Math.random = realRandom;
       for (const k of GLOBAL_KEYS) { if (saved[k]) Object.defineProperty(globalThis, k, saved[k]); else delete globalThis[k]; }
@@ -146,16 +222,41 @@ export const SCENARIOS = {
 
 export async function runScenario(name, opts = {}) {
   const def = SCENARIOS[name];
-  const G = await createGame({ seed: opts.seed ?? def.seed ?? 1, noAI: !def.ai, html: opts.html, hooks: opts.hooks ?? true, noaiRewrite: opts.noaiRewrite ?? true });
+  const G = await createGame({ seed: opts.seed ?? def.seed ?? 1, noAI: !def.ai, html: opts.html, hooks: opts.hooks ?? true, noaiRewrite: opts.noaiRewrite ?? true,
+    legacy: opts.legacy, query: opts.query, inject: opts.inject, keepTrace: opts.keepTrace, onTick: opts.onTick });
   try {
     const r = recorder(G, def.every || 10); def.run(G, r);
     const g = G.g(), p = g.p, e = g.e;
-    return { digests: r.d, startTick: r.start, hitTick: r.hit, seen: Object.keys(r.seen).sort().join(','), final: { t: g.t, phase: g.phase, round: g.round, php: +p.hp.toFixed(3), ehp: +e.hp.toFixed(3), pst: +p.st.toFixed(3), est: +e.st.toFixed(3), thrown: p.thrown, landed: p.landed, cam: G.HK ? G.HK.cam() : null, guard: G.HK ? G.HK.guard() : null } };
+    const out = { digests: r.d, startTick: r.start, hitTick: r.hit, seen: Object.keys(r.seen).sort().join(','), final: { t: g.t, phase: g.phase, round: g.round, php: +p.hp.toFixed(3), ehp: +e.hp.toFixed(3), pst: +p.st.toFixed(3), est: +e.st.toFixed(3), thrown: p.thrown, landed: p.landed, cam: G.HK ? G.HK.cam() : null, guard: G.HK ? G.HK.guard() : null },
+      chain: { n: G.ticks, cp: G.cp.slice(), end: G.chain }, rng: G.rngCount(), keys: { g: [...G.keys.g].sort(), f: [...G.keys.f].sort() } };
+    if (opts.keepTrace) { out.log = G.log; out.rngLog = G.rngLog; }
+    return out;
   } finally { G.dispose(); }
+}
+
+/** Runs one scenario twice and reports the first tick where complete state differs, the differing fields, and the first tick where random-call counts differ. */
+export async function firstDivergence(name, optsA = {}, optsB = {}) {
+  const A = await runScenario(name, { ...optsA, keepTrace: true }), B = await runScenario(name, { ...optsB, keepTrace: true });
+  const n = Math.min(A.log.length, B.log.length); let tick = null, fields = [], rngTick = null;
+  for (let i = 0; i < n; i++) {
+    if (rngTick === null && A.rngLog[i] !== B.rngLog[i]) rngTick = i + 1;
+    if (tick === null && A.log[i] !== B.log[i]) { tick = i + 1; fields = diffObjects(JSON.parse(A.log[i]), JSON.parse(B.log[i]), '', [], 80); }
+    if (tick !== null && rngTick !== null) break;
+  }
+  if (tick === null && A.log.length !== B.log.length) { tick = n + 1; fields = [{ path: 'ticks', a: A.log.length, b: B.log.length }]; }
+  if (tick === null && rngTick === null) return null;
+  return { tick, fields, rngTick, rngA: A.rng, rngB: B.rng };
 }
 
 export async function captureAll(opts = {}) { const out = {}; for (const n of Object.keys(SCENARIOS)) out[n] = await runScenario(n, opts); return out; }
 
-if (process.argv.includes('--capture') && import.meta.url === pathToFileURL(process.argv[1]).href) {
+const isMain = import.meta.url === pathToFileURL(process.argv[1] || '').href;
+if (isMain && process.argv.includes('--capture')) {
   captureAll().then(o => console.log(JSON.stringify(o)));
+} else if (isMain && process.argv.includes('--diff')) {
+  // node tests/harness.mjs --diff <scenario> [--ref original-index.html]
+  // With --ref: the reference game (for example `git show 188e908:index.html > ref.html`) against the current index.html.
+  // Without --ref: the current index.html in legacy mode against its default mode.
+  const a = process.argv, name = a[a.indexOf('--diff') + 1], ri = a.indexOf('--ref');
+  firstDivergence(name, ri >= 0 ? { html: readFileSync(a[ri + 1], 'utf8') } : { legacy: true }, {}).then(d => console.log(d ? JSON.stringify(d, null, 1) : 'no difference in state or random-call counts'));
 }

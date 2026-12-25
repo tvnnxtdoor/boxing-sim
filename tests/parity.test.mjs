@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { createGame, runScenario, SCENARIOS, GAME_PATH, BRIDGE_PATH, ALLOWED_NEW, firstDivergence, chainWindow, diffObjects, schemaProblems, hash64 } from './harness.mjs';
 
 const ORIGINAL_INDEX_BLOB = 'c727556c3859208b103e72ef7ffbf56d0b4c14f4';
-const INTEGRATED_BLOBS = [];  // append the approved integrated index.html blob here when it is committed (empty = only the original is accepted)
+const INTEGRATED_BLOBS = ['5d6078461f045d90fb3a8aafc9e6a55857b29c82'];  // append the approved integrated index.html blob here when it is committed (empty = only the original is accepted)
 const BRIDGE_IMPORT = "import('./input-bridge.js')";
 const blobSha = buf => createHash('sha1').update(Buffer.concat([Buffer.from(`blob ${buf.length}\0`), buf])).digest('hex');
 

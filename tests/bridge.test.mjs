@@ -14,7 +14,7 @@ import { createGame, recorder, SCENARIOS, GAME_PATH, BRIDGE_PATH } from './harne
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const blobSha = buf => createHash('sha1').update(Buffer.concat([Buffer.from(`blob ${buf.length}\0`), buf])).digest('hex');
 const ORIGINAL_INDEX_BLOB = 'c727556c3859208b103e72ef7ffbf56d0b4c14f4';
-const INTEGRATED_BLOBS = [];  // append the approved integrated index.html blob here AND in tests/parity.test.mjs (empty = only the original is accepted)
+const INTEGRATED_BLOBS = ['5d6078461f045d90fb3a8aafc9e6a55857b29c82'];  // append the approved integrated index.html blob here AND in tests/parity.test.mjs (empty = only the original is accepted)
 const GAME_BLOB = blobSha(readFileSync(GAME_PATH));
 const INTEGRATED = INTEGRATED_BLOBS.includes(GAME_BLOB);
 const BRIDGE_SRC = readFileSync(BRIDGE_PATH, 'utf8');

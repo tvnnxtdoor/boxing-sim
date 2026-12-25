@@ -2,6 +2,13 @@
 // Pure logic: no DOM, no Three.js, no fighter objects, no game state, no simulation ticks.
 // All timing uses caller-supplied real timestamps in milliseconds (e.g. requestAnimationFrame time).
 // Output: timestamped logical actions + continuous snapshots. The combat state machine decides what they mean.
+//
+// STATUS (Stage 2A.2). Implemented here as input interpretation only; none of it is wired into the game yet.
+// NOT IMPLEMENTED IN GAME (placeholders, the handler only reports them):
+//   - stance switch (L1+R1): emits 'stanceSwitch' and stores state.stance, the game has no stance mirroring
+//   - loose movement (D-pad Up): emits 'looseMovement' and stores state.looseMovement, no movement physics use it
+//   - checkHook (L1 + Cross/Circle): resolved as kind 'checkHook'; the game has no such strike and aliases it to a hook
+// Unverified on hardware: PS5 touchpad (index 17) and Create (index 8) exposure on iOS Safari.
 
 export const DEFAULT_CONFIG = Object.freeze({
   deadzone: 0.20,            // radial stick deadzone
@@ -16,6 +23,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   feintMaxProgress: 0.4,     // R2 during first 40% of punch startup is a feint request
   feintRecentStrikeMs: 200,  // fallback when the caller gives no punchProgress
   analogPressThreshold: 0.5, // analog trigger value counted as pressed
+  feintPreMs: 67,            // R2 pressed this long BEFORE a strike press also counts as a feint (4 ticks at 60 Hz); clamped 50..80
+  lateralMin: 0.8,           // |x| of the normalized flick direction needed to count as lateral
+  pivotReturnMs: 200,        // lateral flick must snap back below flickRearm within this to confirm a pivot; clamped 50..200
+  bodyStrikeWithGuardHeld: false, // false = original behavior: L2 + R2-held strike stays a head punch
 });
 
 export const GUARD_STYLES = Object.freeze(['High Guard', 'Philly Shell', 'Peek-a-Boo', 'Cross-Arm']);
@@ -27,6 +38,7 @@ export const PROFILES = Object.freeze({
   ps5: Object.freeze({
     name: 'PS5 DualSense',
     labels: { south: 'Cross', east: 'Circle', west: 'Square', north: 'Triangle', l1: 'L1', r1: 'R1', l2: 'L2', r2: 'R2', camera: 'Touchpad', start: 'Options' },
+    cameraFallback: 8, // temporary: Create, used only when the touchpad index is not exposed by the browser
     // Index 17 is how some browsers expose the touchpad click. It is NOT assumed: it is used only if the pad reports it.
     // Index 8 (Create) is deliberately left unmapped so it can never become the camera button by accident.
     buttons: Object.freeze({ ...STD, camera: 17 }),
@@ -59,6 +71,18 @@ export const REQUIRED_BUTTONS = Object.freeze(['south', 'east', 'west', 'north',
 const STD_AXES = Object.freeze({ lx: 0, ly: 1, rx: 2, ry: 3 });
 const validIndex = v => Number.isInteger(v) && v >= 0;
 
+/** Decide which button index cycles the camera. Never assumes the touchpad or Create exists. */
+export function resolveCameraButton(profileKey, buttonCount, overrides = {}) {
+  if (validIndex(overrides.camera)) return { index: overrides.camera, source: 'override' };
+  const p = PROFILES[profileKey] || PROFILES.generic;
+  const primary = p.buttons.camera;
+  if (primary == null) return { index: null, source: 'none' };
+  if (buttonCount > primary) return { index: primary, source: 'primary' };
+  const fb = p.cameraFallback;
+  if (validIndex(fb) && buttonCount > fb) return { index: fb, source: 'fallback', primary };
+  return { index: null, source: 'unavailable', primary };
+}
+
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 export function clampConfig(c = {}) {
@@ -66,6 +90,9 @@ export function clampConfig(c = {}) {
   o.chordGraceMs = clamp(o.chordGraceMs, 40, 50);
   o.tapHoldMs = clamp(o.tapHoldMs, 100, 130);
   o.bufferCapacity = Math.max(2, Math.floor(o.bufferCapacity));
+  o.feintPreMs = clamp(o.feintPreMs, 50, 80);
+  o.pivotReturnMs = clamp(o.pivotReturnMs, 50, 200);
+  o.lateralMin = clamp(o.lateralMin, 0.5, 1);
   o.strikeTable = c.strikeTable || DEFAULT_STRIKE_TABLE;
   return o;
 }
@@ -110,6 +137,8 @@ export class InputHandler {
     this._lastCommit = null; this._r1 = null; this._now = 0;
     this._move = { x: 0, y: 0, mag: 0 }; this._head = { x: 0, y: 0, mag: 0 };
     this._flick = { hist: [], armed: true };
+    this._pivotPend = null; this._r2Used = null;
+    this._hold = 0; this._holdAt = new Map(); this._ignore = new Set();
     this._profileKey = null;
   }
 
@@ -146,15 +175,47 @@ export class InputHandler {
   ackStrike(id) {
     const i = this._buffer.findIndex(s => s.id === id);
     if (i < 0) return false;
-    this._buffer.splice(i, 1); return true;
+    this._buffer.splice(i, 1); this._holdAt.delete(id); return true;
   }
   /** Drop buffered (and optionally still-pending) strikes, e.g. when the fighter is stunned. */
   flushStrikes(reason = 'flush', includePending = true) {
-    const n = this._buffer.length; this._buffer = [];
+    const n = this._buffer.length; this._buffer = []; this._holdAt.clear();
     let p = 0;
     if (includePending) { p = this._pending.length; this._pending = []; }
     this._pushEvent('strikesFlushed', this._now, { count: n, pendingCancelled: p, reason });
     return n + p;
+  }
+
+  /**
+   * Freeze buffer aging for `ms` (hit-stop, pause). Strikes that already expired before the hold began are removed first,
+   * so a hold can never revive them. `now` is the end of the held interval.
+   */
+  holdBuffer(ms, now = this._now) {
+    if (!(ms > 0)) return;
+    this._prune(now - ms);
+    this._hold += ms;
+  }
+
+  /**
+   * Source switch: drop everything in flight WITHOUT committing it. Pending and buffered strikes are discarded, R1 and flick
+   * state are cleared, and every button held right now is ignored until it is physically released, so nothing held across a
+   * switch can fire later as a phantom press. Returns the events produced (guard back to none, strikesFlushed, deactivated).
+   */
+  deactivate(now, reason = 'source-switch') {
+    if (Number.isFinite(now)) this._now = now;
+    for (const n of ALL_BUTTONS) if (this._prev[n]) this._ignore.add(n);
+    const buffered = this._buffer.length, pending = this._pending.length;
+    this._buffer = []; this._pending = []; this._holdAt.clear();
+    this._r1 = null; this._pivotPend = null; this._lastCommit = null; this._r2Used = null;
+    this._flick = { hist: [], armed: true };
+    this._prev = {}; this._downT = {}; this._relT = {};
+    this._move = { x: 0, y: 0, mag: 0 }; this._head = { x: 0, y: 0, mag: 0 };
+    this._events = [];
+    if (this.state.guard !== 'none') { this._pushEvent('guard', this._now, { mode: 'none', prev: this.state.guard }); this.state.guard = 'none'; }
+    this._pushEvent('strikesFlushed', this._now, { count: buffered, pendingCancelled: pending, reason });
+    this._pushEvent('deactivated', this._now, { reason });
+    const ev = this._events; this._events = [];
+    return ev;
   }
 
   // ---------- internals ----------
@@ -200,8 +261,17 @@ export class InputHandler {
     }
     const n = (gp.buttons && gp.buttons.length) || 0;
     const th = this.cfg.analogPressThreshold;
+    const camera = (standard || this.allowStandardFallback)
+      ? resolveCameraButton(key, n, this.overrides)
+      : (validIndex(this.overrides.camera) ? { index: this.overrides.camera, source: 'override' } : { index: null, source: 'none' });
     for (const name of ALL_BUTTONS) {
-      const i = idx[name];
+      let i = idx[name];
+      if (name === 'camera') {
+        if (camera.source === 'fallback') {
+          this._report('camera-button-not-exposed', { profile: key, index: camera.primary, buttonCount: n, fallback: camera.index });
+          i = camera.index;
+        } else if (camera.source === 'primary' || camera.source === 'override') i = camera.index;
+      }
       if (i == null) {
         if (name === 'camera') this._report('camera-unmapped', { profile: key, reason: 'no camera button is defined for this controller; configure buttons.camera' });
         continue;
@@ -223,6 +293,10 @@ export class InputHandler {
 
   _process(now, m, context) {
     this._now = now;
+    if (this._ignore.size) {
+      m = { ...m, buttons: { ...m.buttons } };
+      for (const n of [...this._ignore]) { if (m.buttons[n]) m.buttons[n] = false; else this._ignore.delete(n); }
+    }
     const cfg = this.cfg, st = this.state;
     const ctx = this._ctx = {
       clinched: !!context.clinched,
@@ -251,8 +325,22 @@ export class InputHandler {
     if (pressed('r1')) {
       if (ctx.clinched) this._pushEvent('ignored', now, { button: 'r1', reason: 'already clinched' });
       else {
-        this._r1 = { t0: now, consumed: false, holdSent: false };
+        this._r1 = { t0: now, consumed: false, holdSent: false, usedBy: null };
         if (down('l1')) this._stance(now);
+        else if (this._pivotPend && now - this._pivotPend.t <= cfg.chordGraceMs) {
+          // R1 arrived just after a lateral flick: the pending pivot becomes the R1 sidestep
+          const pp = this._pivotPend; this._pivotPend = null;
+          this._r1.consumed = true; this._r1.usedBy = 'sidestep';
+          this._pushEvent('sidestep', now, { direction: pp.direction, vec: pp.vec, lateral: true });
+        } else {
+          // Circle pressed a moment before R1 (not yet committed): R1+Circle neutral push, no rear hook
+          const i = this._pending.findIndex(q => q.btn === 'east' && now - q.t0 <= cfg.chordGraceMs);
+          if (i >= 0) {
+            const q = this._pending.splice(i, 1)[0];
+            this._r1.consumed = true; this._r1.usedBy = 'push';
+            this._pushEvent('push', now, { context: 'neutral', source: 'r1+circle', cancelledStrikeId: q.id });
+          }
+        }
       }
     }
     if (pressed('l1') && this._r1 && !this._r1.consumed && down('r1') && now - this._r1.t0 <= cfg.chordGraceMs) this._stance(now);
@@ -266,12 +354,23 @@ export class InputHandler {
         else if (b === 'north') this._pushEvent('clinchStrike', now, { hand: 'rear', button: b });
         else if (b === 'east') this._pushEvent('pushOff', now, { button: b });
         else this._pushEvent('ignored', now, { button: b, reason: 'no clinch action' });
+      } else if (b === 'east' && this._r1 && down('r1') && this._r1.usedBy !== 'stance' && this._r1.usedBy !== 'sidestep') {
+        // R1 held + Circle: neutral push. R1 is spent, so it cannot also clinch on release.
+        this._r1.consumed = true; this._r1.usedBy = this._r1.usedBy || 'push';
+        this._pushEvent('push', now, { context: 'neutral', source: 'r1+circle' });
       } else {
-        this._pending.push({
+        const p = {
           id: ++this._id, btn: b, t0: now, relT: null,
           mods: { l1: down('l1'), l2: down('l2'), r2: down('r2') },
           feintAt: null,
-        });
+        };
+        // R2 tapped just before this strike press (strictly earlier frame, not already used by another feint)
+        const r2T = this._downT.r2;
+        if (r2T != null && r2T < now && now - r2T <= cfg.feintPreMs && this._r2Used !== r2T) {
+          this._r2Used = r2T; p.feintAt = r2T;
+          this._pushEvent('feint', now, { source: 'pre', strikeId: p.id, r2PressT: r2T });
+        }
+        this._pending.push(p);
       }
     }
 
@@ -287,6 +386,7 @@ export class InputHandler {
 
     // left stick flick: lunge, or sidestep while R1 is held
     this._detectFlick(now, L, down('r1'));
+    this._resolvePivot(now, L);
 
     // d-pad, camera, pause
     if (pressed('up')) { st.looseMovement = !st.looseMovement; this._pushEvent('looseMovement', now, { enabled: st.looseMovement }); }
@@ -310,7 +410,7 @@ export class InputHandler {
   }
 
   _stance(now) {
-    const r = this._r1; if (r) r.consumed = true;
+    const r = this._r1; if (r) { r.consumed = true; r.usedBy = 'stance'; }
     this.state.stance = this.state.stance === 'orthodox' ? 'southpaw' : 'orthodox';
     this._pushEvent('stanceSwitch', now, { stance: this.state.stance });
   }
@@ -326,14 +426,18 @@ export class InputHandler {
     // Only a strike pressed within the chord grace window qualifies; merely being uncommitted is not enough.
     const inWindow = this._pending.filter(p => now - p.t0 <= cfg.chordGraceMs);
     const pend = inWindow[inWindow.length - 1];
-    if (pend) { pend.feintAt = now; this._pushEvent('feint', now, { source: 'chord', strikeId: pend.id }); return; }
+    if (pend) { pend.feintAt = now; this._r2Used = now; this._pushEvent('feint', now, { source: 'chord', strikeId: pend.id }); return; }
     if (ctx.punchProgress != null) {
-      if (ctx.punchProgress >= 0 && ctx.punchProgress <= cfg.feintMaxProgress)
+      if (ctx.punchProgress >= 0 && ctx.punchProgress <= cfg.feintMaxProgress) {
+        this._r2Used = now;
         this._pushEvent('feint', now, { source: 'startup', progress: ctx.punchProgress, strikeId: this._lastCommit ? this._lastCommit.id : null });
+      }
       return;
     }
-    if (this._lastCommit && now - this._lastCommit.t <= cfg.feintRecentStrikeMs)
+    if (this._lastCommit && now - this._lastCommit.t <= cfg.feintRecentStrikeMs) {
+      this._r2Used = now;
       this._pushEvent('feint', now, { source: 'recentStrike', strikeId: this._lastCommit.id });
+    }
   }
 
   _detectFlick(now, L, r1Held) {
@@ -346,12 +450,26 @@ export class InputHandler {
     if (!fromRest) return;
     f.armed = false;
     const vec = { x: L.x / (L.mag || 1), y: -L.y / (L.mag || 1) };
-    if (r1Held) {
-      if (this._r1) this._r1.consumed = true;
-      this._pushEvent('sidestep', now, { direction: vec.x < 0 ? 'left' : 'right', vec });
-    } else {
-      this._pushEvent('lunge', now, { vec, compass: compass8(vec.x, vec.y) });
+    const lateral = Math.abs(vec.x) >= cfg.lateralMin;
+    const direction = vec.x < 0 ? 'left' : 'right';
+    if (r1Held && lateral) {
+      if (this._r1) { this._r1.consumed = true; this._r1.usedBy = 'sidestep'; }
+      this._pushEvent('sidestep', now, { direction, vec, lateral: true });
+      return;
     }
+    // Plain flick (or a non-lateral flick even with R1 held): informational lunge. R1 is never consumed here.
+    this._pushEvent('lunge', now, { vec, compass: compass8(vec.x, vec.y), lateral });
+    if (lateral) this._pivotPend = { t: now, vec, direction };
+  }
+
+  // A lateral flick becomes a pivot only if the stick snaps back within pivotReturnMs; a sustained push is just movement.
+  _resolvePivot(now, L) {
+    const pp = this._pivotPend, cfg = this.cfg;
+    if (!pp) return;
+    if (L.mag < cfg.flickRearm) {
+      this._pivotPend = null;
+      if (now - pp.t <= cfg.pivotReturnMs + 1e-9) this._pushEvent('pivot', now, { direction: pp.direction, vec: pp.vec, flickT: pp.t });
+    } else if (now - pp.t > cfg.pivotReturnMs) this._pivotPend = null;
   }
 
   _resolveR1(now, r1Down) {
@@ -359,7 +477,7 @@ export class InputHandler {
     if (!r) return;
     if (r1Down) {
       if (!r.consumed && !r.holdSent && now - r.t0 >= cfg.tapHoldMs) {
-        r.holdSent = true; r.consumed = true;
+        r.holdSent = true; r.consumed = true; r.usedBy = r.usedBy || 'hold';
         this._pushEvent('clinch', r.t0 + cfg.tapHoldMs, { mode: 'hold' });
       }
       return;
@@ -385,29 +503,38 @@ export class InputHandler {
     this._pending = keep;
   }
 
+  // Original game rule: L2 makes a body punch unless R2 (guard) was already held, in which case it stays a head punch.
+  // A feint keeps the body zone. Set config.bodyStrikeWithGuardHeld to get plain L2 = body.
+  _zone(p) {
+    if (!p.mods.l2) return 'head';
+    if (this.cfg.bodyStrikeWithGuardHeld || !p.mods.r2 || p.feintAt != null) return 'body';
+    return 'head';
+  }
+
   _commit(p, t, commitment, now) {
     const row = this.cfg.strikeTable[p.btn];
     const v = p.mods.l1 ? row.l1 : row.base;
     const strike = Object.freeze({
       id: p.id, type: 'strike', t, pressT: p.t0, emittedAt: now, button: p.btn,
-      hand: v.hand, kind: v.kind, zone: p.mods.l2 ? 'body' : 'head',
+      hand: v.hand, kind: v.kind, zone: this._zone(p),
       commitment, heavy: commitment === 'heavy',
       mods: Object.freeze({ ...p.mods }), feintRequestedAt: p.feintAt, seq: ++this._seq,
     });
     this._events.push(strike);
     this._lastCommit = { id: p.id, t };
     while (this._buffer.length >= this.cfg.bufferCapacity) {
-      const d = this._buffer.shift();
+      const d = this._buffer.shift(); this._holdAt.delete(d.id);
       this._pushEvent('strikeDropped', now, { strikeId: d.id, reason: 'overflow' });
     }
-    this._buffer.push(strike);
+    this._buffer.push(strike); this._holdAt.set(strike.id, this._hold);
   }
 
   _prune(now) {
     if (!this._buffer.length) return;
     const keep = [];
     for (const s of this._buffer) {
-      if (now - s.t >= this.cfg.bufferExpiryMs) this._pushEvent('strikeExpired', now, { strikeId: s.id });
+      const held = this._hold - (this._holdAt.has(s.id) ? this._holdAt.get(s.id) : this._hold);
+      if (now - s.t - held >= this.cfg.bufferExpiryMs) { this._holdAt.delete(s.id); this._pushEvent('strikeExpired', this._now, { strikeId: s.id }); }
       else keep.push(s);
     }
     this._buffer = keep;
@@ -422,6 +549,7 @@ export const TOUCH_LAYOUT = Object.freeze({
   lup: ['l1', 'west'], rup: ['l1', 'north'],
   blk: ['r2'], body: ['l2'], clinch: ['r1'],
   push: ['push'], sidel: ['sidestepLeft'], sider: ['sidestepRight'],
+  pause: ['start'],
 });
 
 export class TouchAdapter {
@@ -443,9 +571,66 @@ export class TouchAdapter {
     this._ids.delete(id); for (const b of m) this._count[b] = Math.max(0, (this._count[b] || 0) - 1);
   }
   setStick(which, x, y) { this[which] = { x, y }; }
+  /** Release every held touch button and stick (source switch). Does not touch the handler. */
+  releaseAll() {
+    this._count = {}; this._ids.clear();
+    this.left = { x: 0, y: 0 }; this.right = { x: 0, y: 0 };
+  }
   snapshot() {
     const buttons = {}; for (const b in this._count) buttons[b] = this._count[b] > 0;
     return { buttons, sticks: { left: this.left, right: this.right } };
   }
   update(now, context) { return this.handler.updateLogical(now, this.snapshot(), context); }
+}
+
+// ---------- input source switching (pure logic; the host feeds it observations) ----------
+/** Turns raw Gamepad snapshots into the observations SourceSwitcher needs. Pad-agnostic: uses only buttons and axes. */
+export class PadObserver {
+  constructor(cfg = {}) { this.th = cfg.analogPressThreshold ?? DEFAULT_CONFIG.analogPressThreshold; this.dz = cfg.deadzone ?? DEFAULT_CONFIG.deadzone; this._prev = []; }
+  reset() { this._prev = []; }
+  observe(gp) {
+    if (!gp) { this._prev = []; return { connected: false, pressed: false, held: false, stick: 0 }; }
+    const down = (gp.buttons || []).map(b => !!b && (b.pressed === true || (typeof b.value === 'number' && b.value >= this.th)));
+    let pressed = false, held = false;
+    down.forEach((d, i) => { if (d) { held = true; if (!this._prev[i]) pressed = true; } });
+    this._prev = down;
+    const ax = gp.axes || [];
+    const l = applyDeadzone(ax[0] || 0, ax[1] || 0, this.dz).mag, r = applyDeadzone(ax[2] || 0, ax[3] || 0, this.dz).mag;
+    return { connected: true, pressed, held, stick: Math.max(l, r) };
+  }
+}
+
+/**
+ * Keeps exactly one active source. Another source takes over only on deliberate activity (a new pad button press, a stick
+ * pushed to stickThreshold after deadzone, or a new touch on a control) while the current source is idle: no held input and
+ * no activity for idleMs, and at least dwellMs since the last switch. Idle stick drift and held triggers on the inactive
+ * source never count. update() returns null or { from, to, t }; the host then deactivates the outgoing source.
+ */
+export class SourceSwitcher {
+  constructor(opts = {}) {
+    this.cfg = { idleMs: 400, stickThreshold: 0.5, dwellMs: 300, ...opts };
+    this.current = opts.initial === 'pad' ? 'pad' : 'touch';
+    this._busyT = { pad: -Infinity, touch: -Infinity };
+    this._switchT = -Infinity;
+  }
+  /** obs.pad = PadObserver result; obs.touch = { pointerDown: new touch this frame, held: any touch down } */
+  update(now, obs = {}) {
+    const pad = obs.pad || {}, touch = obs.touch || {};
+    const eps = 1e-9;
+    const act = {
+      pad: !!pad.connected && (!!pad.pressed || (pad.stick || 0) + eps >= this.cfg.stickThreshold),
+      touch: !!touch.pointerDown,
+    };
+    const held = { pad: !!pad.connected && !!pad.held, touch: !!touch.held };
+    const cur = this.current, other = cur === 'pad' ? 'touch' : 'pad';
+    if (act[cur] || held[cur]) this._busyT[cur] = now;
+    if (act[other]) {
+      const idle = !held[cur] && now - this._busyT[cur] >= this.cfg.idleMs;
+      if (idle && now - this._switchT >= this.cfg.dwellMs) {
+        this.current = other; this._switchT = now; this._busyT[other] = now;
+        return { from: cur, to: other, t: now };
+      }
+    }
+    return null;
+  }
 }

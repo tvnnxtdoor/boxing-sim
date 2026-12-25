@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Boxing Sim - controller test</title>
+<style>
+body{margin:0;padding:12px;background:#111;color:#eee;font:14px/1.35 -apple-system,system-ui,sans-serif}
+h1{font-size:18px;margin:0 0 6px}h2{font-size:15px;margin:14px 0 6px;color:#9cf}
+.box{background:#1b1b1b;border:1px solid #333;border-radius:8px;padding:8px 10px;margin:8px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:6px}
+.btn{border:1px solid #444;border-radius:6px;padding:4px 6px;background:#222;font-family:ui-monospace,Menlo,monospace;font-size:12px}
+.btn.on{background:#2e7d32;border-color:#6c6}.btn.seen{border-color:#fc3}.btn.key{outline:2px solid #39f}.btn.missing{opacity:.35}
+pre{white-space:pre-wrap;margin:0;font-size:12px}.ok{color:#7d7}.warn{color:#fc3}.bad{color:#f77}
+.bar{height:8px;background:#333;border-radius:4px;overflow:hidden}.bar>i{display:block;height:8px;background:#39f}
+</style></head><body>
+<h1>Boxing Sim controller test</h1>
+<div class="box">Connect the controller, then press any button on it (Safari only shows a controller after the first press). This page changes nothing in the game.</div>
+<div id="status" class="box">Waiting for a controller...</div>
+<h2>Camera binding</h2><div id="camera" class="box">-</div>
+<h2>Buttons</h2><div id="buttons" class="grid"></div>
+<h2>Axes</h2><div id="axes" class="box"></div>
+<h2>Report (screenshot or copy this)</h2><div class="box"><pre id="report"></pre></div>
+<script type="module">
+const out = id => document.getElementById(id);
+let mod = null;
+try { mod = await import('../input.mjs'); } catch (e) { out('status').innerHTML = '<span class="bad">Could not load ../input.mjs: ' + String(e && e.message || e) + '</span>'; }
+const LABEL = ['0 South (A/Cross)', '1 East (B/Circle)', '2 West (X/Square)', '3 North (Y/Triangle)', '4 L1/LB', '5 R1/RB', '6 L2/LT', '7 R2/RT',
+  '8 View/Create', '9 Menu/Options', '10 L3', '11 R3', '12 D-pad up', '13 D-pad down', '14 D-pad left', '15 D-pad right', '16 Home/PS', '17 Touchpad (if exposed)'];
+const KEY = new Set([8, 11, 17]);
+const seen = new Set(); const everLen = { max: 0 };
+const pressedLog = [];
+function fmt(v) { return (Math.round(v * 100) / 100).toFixed(2); }
+function frame() {
+  const pads = (navigator.getGamepads ? Array.from(navigator.getGamepads()) : []).filter(Boolean);
+  if (!pads.length) { out('status').textContent = 'No controller reported yet. Press a button on it.'; requestAnimationFrame(frame); return; }
+  const gp = pads[0];
+  const n = gp.buttons.length; everLen.max = Math.max(everLen.max, n);
+  const profile = mod ? mod.detectProfile(gp) : 'unknown';
+  const cam = mod ? mod.resolveCameraButton(profile, n, {}) : null;
+  out('status').innerHTML = 'id: <b>' + gp.id + '</b><br>mapping: <b>' + (gp.mapping || '(empty = non-standard)') + '</b>' +
+    '<br>buttons reported: <b>' + n + '</b> &nbsp; axes: <b>' + gp.axes.length + '</b> &nbsp; detected profile: <b>' + profile + '</b>' +
+    (gp.mapping === 'standard' ? '' : '<br><span class="bad">Non-standard mapping: the game would refuse this pad unless every button is overridden.</span>');
+  const rows = [];
+  const total = Math.max(18, n);
+  for (let i = 0; i < total; i++) {
+    const b = gp.buttons[i];
+    const exists = i < n;
+    const on = !!b && (b.pressed || b.value >= 0.5);
+    if (on && !seen.has(i)) { seen.add(i); pressedLog.push(i); }
+    const cls = ['btn'];
+    if (!exists) cls.push('missing'); if (on) cls.push('on'); else if (seen.has(i)) cls.push('seen'); if (KEY.has(i)) cls.push('key');
+    rows.push('<div class="' + cls.join(' ') + '">' + (LABEL[i] || (i + ' extra')) + '<br>' + (exists ? (on ? 'PRESSED ' : 'up ') + fmt(b.value) : 'not exposed') + '</div>');
+  }
+  out('buttons').innerHTML = rows.join('');
+  out('axes').innerHTML = Array.from(gp.axes).map((a, i) => 'axis ' + i + ': ' + fmt(a) + '<div class="bar"><i style="width:' + Math.round((a + 1) * 50) + '%"></i></div>').join('');
+  let camText;
+  if (!cam) camText = 'input.mjs not loaded';
+  else if (cam.source === 'primary') camText = '<span class="ok">Camera would use index ' + cam.index + ' (' + (profile === 'ps5' ? 'touchpad' : 'View') + ').</span>';
+  else if (cam.source === 'fallback') camText = '<span class="warn">Touchpad (index ' + cam.primary + ') is NOT exposed (only ' + n + ' buttons). Camera would fall back to index ' + cam.index + ' (Create).</span> Press Create and confirm index 8 lights up.';
+  else if (cam.source === 'unavailable') camText = '<span class="bad">Neither the touchpad nor Create is exposed. No camera button available.</span>';
+  else camText = '<span class="warn">No camera button is defined for this controller (' + cam.source + ').</span>';
+  out('camera').innerHTML = camText;
+  out('report').textContent = [
+    'id: ' + gp.id, 'mapping: ' + (gp.mapping || '(empty)'), 'buttons: ' + n + ' (max seen ' + everLen.max + ')', 'axes: ' + gp.axes.length,
+    'profile: ' + profile, 'camera: ' + (cam ? cam.source + (cam.index != null ? ' index ' + cam.index : '') : 'n/a'),
+    'indices pressed so far (in order): ' + (pressedLog.join(', ') || 'none'),
+    'touchpad (17) exposed: ' + (n > 17 ? 'yes' : 'no'), 'create (8) pressed: ' + (seen.has(8) ? 'yes' : 'not yet'),
+    'touchpad (17) pressed: ' + (seen.has(17) ? 'yes' : 'not yet'), 'R3 (11) pressed: ' + (seen.has(11) ? 'yes' : 'not yet'),
+    'user agent: ' + navigator.userAgent,
+  ].join('\n');
+  requestAnimationFrame(frame);
+}
+window.addEventListener('gamepadconnected', () => {});
+requestAnimationFrame(frame);
+</script></body></html>

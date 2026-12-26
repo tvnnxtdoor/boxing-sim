@@ -13,19 +13,19 @@ test('flags: a pin accepts only 0, 1 or 2, the first valid value wins, and anyth
   for (const [s, want] of Object.entries(pins)) assert.equal(parseFlags(s).pin, want, JSON.stringify(s));
 });
 test('flags: mods, perf and pack-test are parsed strictly', () => {
-  assert.deepEqual(parseFlags('').mods, ['perf']); assert.deepEqual(parseFlags('?mods=perf').mods, ['perf']);
+  assert.deepEqual(parseFlags('').mods, ['perf', 'fx']); assert.deepEqual(parseFlags('?mods=perf').mods, ['perf']); assert.deepEqual(parseFlags('?mods=fx,perf').mods, ['fx', 'perf']);
   assert.deepEqual(parseFlags('?mods=nonsense').mods, []); assert.deepEqual(parseFlags('?mods=').mods, []); assert.deepEqual(parseFlags('?mods=perf,audio').mods, ['perf']);
   assert.equal(parseFlags('?perf=1').perf, true); assert.equal(parseFlags('?perf=0').perf, false); assert.equal(parseFlags('?perf').perf, false); assert.equal(parseFlags('').perf, false);
   for (const t of ['throw-create', 'throw-init', 'throw-init-late', 'throw-pre', 'throw-post', 'throw-event', 'throw-core', 'slow-pre']) assert.equal(parseFlags('?pack-test=' + t).test, t);
   assert.equal(parseFlags('?pack-test=bogus').test, null); assert.equal(parseFlags('').test, null);
 });
 
-test('hook table (Stage 1): exactly the documented hooks, no HUD takeover, no audio mute, no effect ownership, perf is the only live module', () => {
+test('hook table (Stage 2A): exactly the documented hooks, no HUD takeover, no audio mute, no effect ownership, perf is the only live module', () => {
   const h = makeHarness(pack);
   assert.deepEqual(Object.keys(h.table).sort(), ['event', 'mute', 'own', 'post', 'pre', 'status', 'teardown']);
   assert.equal('hud' in h.table, false, 'the legacy HUD stays in charge in Stage 1');
   assert.equal(h.table.mute(), false); assert.equal(h.table.own(), false);
-  const s = h.table.status(); assert.equal(s.stage, 1); assert.deepEqual(s.live, ['perf']); assert.deepEqual(s.errors, []); assert.equal(s.dead, false);
+  const s = h.table.status(); assert.equal(s.stage, 2); assert.deepEqual(s.live, ['perf']); assert.deepEqual(s.errors, []); assert.equal(s.dead, false);   // the fake API has no three.js, so the fx module declines to start
 });
 test('High is production-equivalent: 600 steady frames and many events make no renderer call at all', () => {
   const h = makeHarness(pack);
@@ -58,7 +58,7 @@ test('overlay: only with ?perf=1, shows the build stamp, tier, pin state and eve
     const off = makeHarness(pack); for (let i = 0; i < 30; i++) off.frame(); assert.equal(d.els.length, 0, 'no overlay by default');
     const h = makeHarness(pack, '?perf=1&q=1'); h.table.event('hit'); h.table.event('block'); for (let i = 0; i < 60; i++) h.frame();
     assert.equal(d.els.length, 1); const el = d.els[0];
-    assert.match(el.textContent, /pack s1 base 5d6078/); assert.match(el.textContent, /tier MED\(1\) PINNED/); assert.match(el.textContent, /ev block:1 hit:1/); assert.match(el.textContent, /pr 1\.70/);
+    assert.match(el.textContent, /pack s2 base 5d6078/); assert.match(el.textContent, /tier MED\(1\) PINNED/); assert.match(el.textContent, /ev block:1 hit:1/); assert.match(el.textContent, /pr 1\.70/);
     assert.equal(el.style.cssText.includes('pointer-events:none'), true, 'the overlay never intercepts touches');
     h.table.teardown(); assert.equal(el.removed, true);
   } finally { d.restore(); }

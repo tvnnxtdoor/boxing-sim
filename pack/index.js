@@ -1,9 +1,10 @@
-// pack/index.js - entry point of the preview pack. Stage 1: plumbing only (event counting, frame monitoring, quality controller, overlay).
+// pack/index.js - entry point of the preview pack. Stage 1: plumbing (event counting, frame monitoring, quality controller, overlay). Stage 2A: 3D impact effects (fx).
 // Contract with preview.html: create(api) returns the hook table below or throws; every hook is also guarded by preview.html, which calls teardown() on failure.
 import { createPerf } from './perf.js';
+import { createFx } from './fx.js';
 export { makeRng, hashSeed } from './rng.js';
-export const PACK_STAGE = 1;
-const MODULES = [['perf', createPerf]];            // later stages append audio, fx, gfx and hud here, in that order
+export const PACK_STAGE = 2;
+const MODULES = [['perf', createPerf], ['fx', createFx]];            // later stages append audio, gfx and hud here, in that order
 const KNOWN = MODULES.map(m => m[0]);
 const TESTS = ['throw-create', 'throw-init', 'throw-init-late', 'throw-pre', 'throw-post', 'throw-event', 'throw-core', 'slow-pre'];
 if (typeof location !== 'undefined' && new URLSearchParams(location.search).get('pack-test') === 'hang') await new Promise(() => {});
@@ -21,7 +22,8 @@ export function create(api, opts = {}) {
   if (flags.test === 'throw-create') throw new Error('injected create failure');
   const now = opts.now || api.now || (() => performance.now());
   const live = new Map(), errors = []; let dead = false, preCalls = 0;
-  const ctx = { api, flags, now, errors, stage: PACK_STAGE, cpu: { frame: 0, prev: 0 }, requestSafe: level => requestSafe(level) };
+  const quality = { get tier() { const p = live.get('perf'); return p && p.controller ? p.controller.tier : 2; } };   // read-only view of the quality tier for effect modules
+  const ctx = { api, flags, now, errors, stage: PACK_STAGE, cpu: { frame: 0, prev: 0 }, quality, requestSafe: level => requestSafe(level) };
   const fail = (name, e) => { errors.push({ name, message: String(e && e.message || e) }); if (errors.length > 20) errors.shift(); };
   function quarantine(name, e) { const m = live.get(name); live.delete(name); fail(name, e); try { if (m && m.teardown) m.teardown(); } catch (e2) { fail(name, e2); } }
   function requestSafe(level) { if (level >= 1) for (const n of ['gfx', 'fx']) if (live.has(n)) quarantine(n, new Error('safe mode ' + level)); if (level >= 2) table.teardown(); }
@@ -36,7 +38,7 @@ export function create(api, opts = {}) {
   for (const [name, factory] of MODULES) {
     if (!flags.mods.includes(name)) continue;
     let m = null;
-    try { if (flags.test === 'throw-init' && name === 'perf') throw new Error('injected init failure'); m = factory(ctx); if (m.init) m.init(); live.set(name, m); }
+    try { if (flags.test === 'throw-init' && name === 'perf') throw new Error('injected init failure'); m = factory(ctx); if (!m) continue; if (m.init) m.init(); live.set(name, m); }
     catch (e) { fail(name, e); try { if (m && m.teardown) m.teardown(); } catch (e2) { fail(name, e2); } }
   }
   const table = {
